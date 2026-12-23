@@ -1,0 +1,18 @@
+change: CHG-1
+pack: factory/cli@1
+boundary: factory@1
+behaviors:
+  - BEH-FACTORY-001
+  - BEH-FACTORY-002
+  - BEH-FACTORY-003
+  - BEH-FACTORY-004
+  - BEH-FACTORY-005
+  - BEH-FACTORY-006
+  - BEH-FACTORY-007
+  - BEH-FACTORY-008
+  - BEH-FACTORY-009
+  - BEH-FACTORY-010
+reason: initial behavior-pack adoption baseline for factory-app CLI
+owner: tony
+status: accepted
+declared_at: 2026-12-23
