@@ -1,0 +1,117 @@
+"""Unit tests for factory.workspace: export isolation, whitelist sync, L2 rollback, 3-stage commits."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+import yaml
+
+from factory.config import DEFAULT_PROTECTED_PATHS
+from factory.workspace import WorkspaceError, WorkspaceManager
+from tests.helpers import TempWorkspace, git, init_git_repo, write_sample_contract
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tw = TempWorkspace()
+        self.repo = init_git_repo(self.tw.tmp / "repo")
+        self.ws = WorkspaceManager(self.repo, DEFAULT_PROTECTED_PATHS)
+
+    def tearDown(self) -> None:
+        self.tw.cleanup()
+
+    def test_contract_export_excludes_git_and_src_and_sync_forces_proposed(self) -> None:
+        (self.repo / ".factory" / "runs" / "r1").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".factory" / "runs" / "r1" / "secret.txt").write_text("hidden", encoding="utf-8")
+        write_sample_contract(self.repo, "001-demo", change_status="proposed")
+
+        export_dir = self.tw.tmp / "contract-ws"
+        snap = self.ws.export_contract_workspace(self.repo, export_dir, request_text="# req\n")
+        self.assertFalse((export_dir / ".git").exists())
+        self.assertFalse((export_dir / "src").exists())
+        self.assertFalse((export_dir / ".factory").exists())
+        self.assertTrue((export_dir / "REQUEST.md").is_file())
+        self.assertTrue((export_dir / "specs" / "001-demo" / "behaviors.yaml").is_file())
+
+        # Agent attempts: (a) valid CHG set to accepted, (b) forbidden frozen edit, (c) forbidden src edit, (d) symlink.
+        chg = export_dir / "changes" / "CHG-1.yaml"
+        doc = yaml.safe_load(chg.read_text(encoding="utf-8"))
+        doc["status"] = "accepted"
+        chg.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+        (export_dir / "tests" / "frozen" / "evil@1").mkdir(parents=True, exist_ok=True)
+        (export_dir / "tests" / "frozen" / "evil@1" / "manifest.json").write_text("{}", encoding="utf-8")
+        (export_dir / "ledger").mkdir(parents=True, exist_ok=True)
+        (export_dir / "ledger" / "known-deviations.yaml").write_text("[]\n", encoding="utf-8")
+        (export_dir / "src").mkdir(parents=True, exist_ok=True)
+        (export_dir / "src" / "hack.py").write_text("bad", encoding="utf-8")
+        (export_dir / "corpus" / "escape.link").parent.mkdir(parents=True, exist_ok=True)
+        (export_dir / "corpus" / "escape.link").symlink_to("/etc/hosts")
+
+        target = self.tw.tmp / "target-sync"
+        target.mkdir()
+        res = self.ws.sync_contract_back(export_dir, target, snap, target_feature="001-demo")
+        self.assertIn("changes/CHG-1.yaml", res.synced)
+        self.assertIn("changes/CHG-1.yaml", res.forced_proposed)
+        self.assertIn("tests/frozen/evil@1/manifest.json", res.rejected)
+        self.assertIn("ledger/known-deviations.yaml", res.rejected)
+        self.assertIn("src/hack.py", res.rejected)
+        self.assertIn("corpus/escape.link", res.rejected)
+        synced_doc = yaml.safe_load((target / "changes" / "CHG-1.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(synced_doc["status"], "proposed")
+
+    def test_l2_detects_and_rolls_back_tracked_untracked_and_history_rewrites(self) -> None:
+        write_sample_contract(self.repo, "001-demo")
+        wt = self.ws.create_worktree(self.tw.tmp / "impl-ws", self.ws.current_head())
+        try:
+            write_sample_contract(wt, "001-demo")
+            c1 = self.ws.commit_approval(wt, "changes/CHG-1.yaml", "tony")
+            c2 = self.ws.commit_contract(wt, "001-demo")
+            self.assertTrue(self.ws.check_protected_paths(wt, c2).ok)
+
+            # Tracked edit to protected path.
+            pre = self.ws.checkpoint_attempt(wt)
+            spec = wt / "specs" / "001-demo" / "behaviors.yaml"
+            original = spec.read_text(encoding="utf-8")
+            spec.write_text(original + "# tampered\n", encoding="utf-8")
+            chk = self.ws.check_protected_paths(wt, c2)
+            self.assertFalse(chk.ok)
+            self.assertIn("specs/001-demo/behaviors.yaml", chk.violations)
+            self.ws.rollback_violating_attempt(wt, pre, c2)
+            self.assertTrue(self.ws.check_protected_paths(wt, c2).ok)
+            self.assertEqual(spec.read_text(encoding="utf-8"), original)
+
+            # Untracked file inside protected dir.
+            evil = wt / "tests" / "frozen" / "fake.txt"
+            evil.parent.mkdir(parents=True, exist_ok=True)
+            evil.write_text("tamper", encoding="utf-8")
+            chk2 = self.ws.check_protected_paths(wt, c2)
+            self.assertFalse(chk2.ok)
+            self.assertIn("tests/frozen/fake.txt", chk2.violations)
+            self.ws.rollback_violating_attempt(wt, pre, c2)
+            self.assertFalse(evil.exists())
+
+            # History rewrite (reset to Commit 1).
+            git(wt, "reset", "--hard", c1)
+            chk3 = self.ws.check_protected_paths(wt, c2)
+            self.assertFalse(chk3.ok)
+            self.assertTrue(chk3.history_rewritten)
+            self.ws.rollback_violating_attempt(wt, pre, c2)
+            self.assertTrue(self.ws.check_protected_paths(wt, c2).ok)
+
+            # Clean candidate commit chain: c3 -> c2 -> c1.
+            (wt / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            c3 = self.ws.commit_candidate(wt, "2026-12-23-0001", contract_commit=c2, feature_id="001-demo")
+            self.assertEqual(git(wt, "rev-parse", f"{c3}^").stdout.strip(), c2)
+            self.assertEqual(git(wt, "rev-parse", f"{c2}^").stdout.strip(), c1)
+        finally:
+            self.ws.remove_worktree(wt)
+
+    def test_empty_protected_paths_rejected(self) -> None:
+        with self.assertRaises(WorkspaceError):
+            WorkspaceManager(self.repo, ())
+
+
+if __name__ == "__main__":
+    unittest.main()

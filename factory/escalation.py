@@ -1,0 +1,207 @@
+"""Human escalation artifact generation, parsing, and answer handling."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Sequence
+
+import yaml
+
+from factory.models import DecisionItem, DecisionOption, Escalation, json_safe
+
+OPEN_QUESTION_RE = re.compile(r"^\s*[-*]\s+\[\s\]\s+(.*\S)\s*$")
+OPEN_QUESTIONS_HEADER_RE = re.compile(r"^##\s+Open questions\s*$", re.I | re.M)
+NEXT_H2_RE = re.compile(r"^##\s+", re.M)
+
+
+def extract_open_questions(spec_path: str | Path) -> list[DecisionItem]:
+    """Parse unchecked `- [ ] ...` items from the `## Open questions` section of spec.md."""
+    path = Path(spec_path)
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8")
+    header = OPEN_QUESTIONS_HEADER_RE.search(text)
+    if not header:
+        return []
+    rest = text[header.end():]
+    next_h2 = NEXT_H2_RE.search(rest)
+    section = rest[: next_h2.start()] if next_h2 else rest
+
+    items: list[DecisionItem] = []
+    for line in section.splitlines():
+        match = OPEN_QUESTION_RE.match(line)
+        if not match:
+            continue
+        question = match.group(1).strip()
+        qid = f"Q-{len(items) + 1:03d}"
+        items.append(
+            DecisionItem(
+                id=qid,
+                question=question,
+                options=(
+                    DecisionOption(id="A", label="Clarify / provide answer via --answer"),
+                    DecisionOption(id="B", label="Defer / exclude from scope"),
+                ),
+            )
+        )
+    return items
+
+
+def build_contract_summary(
+    repo_root: str | Path,
+    feature_id: str,
+    change_path: str | None = None,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
+    """Build a human-readable summary, behavior list, and change scope dict."""
+    root = Path(repo_root).resolve()
+    feature_dir = root / "specs" / feature_id
+    behaviors_path = feature_dir / "behaviors.yaml"
+    behaviors_summary: list[dict[str, Any]] = []
+    if behaviors_path.is_file():
+        pack = yaml.safe_load(behaviors_path.read_text(encoding="utf-8")) or {}
+        for beh in (pack.get("behaviors") or []) if isinstance(pack, dict) else []:
+            if not isinstance(beh, dict):
+                continue
+            behaviors_summary.append(
+                {
+                    "id": str(beh.get("id") or ""),
+                    "title": str(beh.get("title") or beh.get("then") or ""),
+                    "requirements": list(beh.get("requirements") or []),
+                    "examples": list(beh.get("examples") or []),
+                }
+            )
+
+    change_scope: dict[str, Any] | None = None
+    if change_path:
+        chg_file = root / change_path
+        if chg_file.is_file():
+            chg_data = yaml.safe_load(chg_file.read_text(encoding="utf-8")) or {}
+            if isinstance(chg_data, dict):
+                change_scope = json_safe(
+                    {
+                        "path": change_path,
+                        "change": chg_data.get("change"),
+                        "pack": chg_data.get("pack"),
+                        "status": chg_data.get("status"),
+                        "behaviors": list(chg_data.get("behaviors") or []),
+                        "reason": chg_data.get("reason", ""),
+                    }
+                )
+
+    parts = [f"Feature `{feature_id}`: {len(behaviors_summary)} behavior(s)"]
+    if change_scope and change_scope.get("change"):
+        parts.append(
+            f"change scope `{change_scope['change']}` ({change_scope.get('pack') or '-'})"
+        )
+    return " | ".join(parts), behaviors_summary, change_scope
+
+
+def render_escalation_markdown(escalation: Escalation) -> str:
+    """Render an Escalation into concise Markdown for human review."""
+    lines = [
+        f"# Human Escalation: `{escalation.run_id}`",
+        "",
+        f"- **Reason:** `{escalation.reason}`",
+        f"- **Summary:** {escalation.summary}",
+        f"- **Created:** {escalation.created_at}",
+        "",
+    ]
+
+    if escalation.change_scope:
+        scope = escalation.change_scope
+        lines += [
+            "## Change Scope",
+            "",
+            f"- Path: `{scope.get('path', '-')}`",
+            f"- Change: `{scope.get('change', '-')}` (`{scope.get('status', '-')}`)",
+            f"- Pack: `{scope.get('pack', '-')}`",
+            f"- Behaviors: {', '.join(f'`{b}`' for b in (scope.get('behaviors') or [])) or '-'}",
+        ]
+        if scope.get("reason"):
+            lines.append(f"- Reason: {scope['reason']}")
+        lines.append("")
+
+    if escalation.behaviors_summary:
+        lines += [
+            "## Behaviors",
+            "",
+            "| ID | Summary | Requirements | Examples |",
+            "|---|---|---|---|",
+        ]
+        for beh in escalation.behaviors_summary:
+            bid = beh.get("id", "-")
+            title = str(beh.get("title", "-")).replace("|", "\\|").replace("\n", " ")
+            reqs = ", ".join(str(r) for r in (beh.get("requirements") or [])) or "-"
+            examples = ", ".join(str(e) for e in (beh.get("examples") or [])) or "-"
+            lines.append(f"| `{bid}` | {title} | {reqs} | {examples} |")
+        lines.append("")
+
+    if escalation.decisions:
+        lines += ["## Decisions Required", ""]
+        for dec in escalation.decisions:
+            beh_note = f" (`{dec.behavior}`)" if dec.behavior else ""
+            lines.append(f"### {dec.id}{beh_note}: {dec.question}")
+            if dec.trace:
+                lines.append(f"- Trace: `{dec.trace}`")
+            for opt in dec.options:
+                src = f" [{opt.source}]" if opt.source else ""
+                lines.append(f"- **{opt.id}**: {opt.label}{src}")
+                if opt.detail:
+                    lines.append(f"  - {opt.detail}")
+            lines.append("")
+
+    answer_flags = " ".join(f"--answer {dec.id}=A" for dec in escalation.decisions)
+    accept_flag = " --accept-chg" if escalation.change_scope else ""
+    lines += [
+        "## How to Respond",
+        "",
+        "```bash",
+        f"factory approve {escalation.run_id} {answer_flags}{accept_flag}".replace("  ", " ").strip(),
+        f"factory resume {escalation.run_id}",
+        "```",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def write_escalation(run_dir: str | Path, escalation: Escalation) -> tuple[Path, Path]:
+    """Write both escalation.json (machine-readable) and escalation.md (human-readable)."""
+    directory = Path(run_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    json_path = directory / "escalation.json"
+    md_path = directory / "escalation.md"
+    json_path.write_text(
+        json.dumps(escalation.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    md_path.write_text(
+        render_escalation_markdown(escalation),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return json_path, md_path
+
+
+def load_escalation(run_dir: str | Path) -> Escalation | None:
+    """Load escalation.json from a run directory if present."""
+    json_path = Path(run_dir) / "escalation.json"
+    if not json_path.is_file():
+        return None
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return None
+    return Escalation.from_dict(data)
+
+
+def parse_answers(raw_answers: Sequence[str]) -> dict[str, str]:
+    """Parse `Q-001=A` CLI arguments into a dict."""
+    parsed: dict[str, str] = {}
+    for entry in raw_answers:
+        key, sep, value = entry.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise ValueError(f"invalid --answer format (expected ID=VALUE): {entry!r}")
+        parsed[key.strip()] = value.strip()
+    return parsed

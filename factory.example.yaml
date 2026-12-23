@@ -1,0 +1,39 @@
+# factory-app configuration example
+# Copy to <target-repo>/factory.yaml (or generate with `factory init`).
+
+owner: tony
+bp_home: ~/Documents/deepseek-harness/behavior-pack
+bp_commit: a964b87
+# Set true to reject newer commits in bp_home instead of warning on descendants.
+bp_pin_strict: false
+
+integration_branch: factory/integration
+deliver: branch        # pr | branch | local-commit
+
+drivers:
+  contract: copilot-headless
+  coding: copilot-headless
+  probe:
+    - copilot-headless
+    - grok-headless
+  # Optional per-driver overrides (executable, extra_args, model, etc.)
+  options: {}
+
+budgets:
+  contract_attempts: 4
+  coding_attempts: 8
+  agent_timeout_s: 1800
+  probe_attempts: 1
+  feedback_max_bytes: 6144
+  stuck_repeat_limit: 3
+
+policy:
+  auto_approve_additive: false
+  probe: auto          # auto | always | never
+  sandbox: none        # none | bwrap
+  protected_extra: []
+  # Optional extra environment variables passed to agent drivers.
+  env_allowlist: []
+  holdout: true
+  # Optional author string for Commit 1 when approve runs in non-local mode.
+  approval_author: null
