@@ -1,0 +1,25 @@
+{
+  "boundary": "factory@1",
+  "created_at": "2026-12-23T23:04:01+00:00",
+  "files": {
+    "boundary.json": "1e7e55f1b6379f15fa69ffa82f079e26d88b3ce33736f18816345ba61e8da275",
+    "cases.json": "894353ac8bf23143e9c1039e9d681c72848d13ed3dafe8ec6e8a6ebccbe28f9a",
+    "corpus.jsonl": "78af97c2a0d22a2a7ad5807a0b1780cd55b1bfbd3d8d102c109ace1326e0b0b2",
+    "pack.json": "518075dfa565765f4a6185767cc19af9ca2135e06119cd9dfafbfb0b9e260012"
+  },
+  "generator": "engine.frozen.generator@1",
+  "pack": "factory/cli@1",
+  "requires": {
+    ".bp-root": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "corpus/fixtures/bad-config-repo/factory.yaml": "4478e24819e6a1c824477b31c0bb628beefc81d95fdbfdf12bbd03c3047d1a9f",
+    "corpus/fixtures/bad-deliver-repo/factory.yaml": "eaea85dc25164aed593ddaefecb6107d5c481c2ea7dc7dc4d0d9352a53c9369a",
+    "corpus/fixtures/empty-repo/README.md": "6e8d239dba99e45c9bd00df88ae9ea4c5b4b9d8542a4f948e7dc6a1e4769f642",
+    "corpus/fixtures/seeded-repo/.factory/runs/2026-12-23-0001/escalation.json": "ff1fd69ff944e7b9fa0aaf11f725014038bdcced2d74f7553f2017a8742f3d25",
+    "corpus/fixtures/seeded-repo/.factory/runs/2026-12-23-0001/state.json": "d5c39b0582fc418eaa45c19f693f6de26f7375cbdeb3ebf6c9612fd76cfd6409",
+    "corpus/fixtures/seeded-repo/.factory/runs/2026-12-23-0002/state.json": "116cbadb78d26de72524fbae512f56233fc17c3ceb349c1baf07271dbbffa87a",
+    "corpus/fixtures/seeded-repo/.factory/runs/2026-12-23-0003/state.json": "049d28e8d79906b33b70fe97aee87626c9235e1424a3f9c7a2a992b62fb04cd6",
+    "corpus/fixtures/seeded-repo/factory.yaml": "734c6e6837e112867beecf931da31a0d03f9abb45e5691ce44a84bae5d3a5a64"
+  },
+  "suite": "factory.cli@1",
+  "suite_hash": "bda18decadec98a0d7e9ffe8d118a56eb94a94d46c11d6de5dacd5722cda8c25"
+}

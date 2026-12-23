@@ -1,0 +1,116 @@
+pack: factory/cli
+version: 1
+boundary: factory@1
+owner: tony
+updated_at: 2026-12-23
+
+behaviors:
+  - id: BEH-FACTORY-001
+    requirements: [FR-001]
+    title: status on empty repo reports no runs
+    given: a repository with no .factory/runs directory
+    when: status is invoked in text or --json mode
+    then: 'exit 0 with "no runs found" (text) or {"runs": []} (--json), empty stderr'
+    examples: [TR-0001, TR-0002]
+    invariants: [empty-repo-succeeds-cleanly]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-002
+    requirements: [FR-002]
+    title: status lists all seeded runs in sorted order
+    given: a repository with waiting_human, delivered, and escalated runs
+    when: status is invoked without a run id
+    then: exit 0 listing all three runs in text table or JSON array format
+    examples: [TR-0003, TR-0004]
+    invariants: [all-runs-listed-in-order]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-003
+    requirements: [FR-003]
+    title: status <run_id> inspects a single run with escalation
+    given: a seeded repository containing run 2026-12-23-0001 with escalation.json
+    when: status 2026-12-23-0001 is invoked in text or --json mode
+    then: exit 0 printing run fields and embedding escalation JSON when present
+    examples: [TR-0005, TR-0006]
+    invariants: [single-run-includes-escalation]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-004
+    requirements: [FR-004]
+    title: status rejects missing or path-traversal run ids
+    given: a seeded repository
+    when: status is invoked with a nonexistent run id or ../escape
+    then: exit 2 with factory error diagnostic on stderr and empty stdout
+    examples: [TR-0007, TR-0008]
+    invariants: [invalid-run-id-blocked]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-005
+    requirements: [FR-005]
+    title: report aggregates metrics on empty and seeded repos
+    given: an empty repository or a seeded repository with three runs
+    when: report is invoked in Markdown or --json mode
+    then: exit 0 with accurate totals, median human minutes, averages, violations, failure categories, and mutation trend
+    examples: [TR-0009, TR-0010, TR-0011, TR-0012]
+    invariants: [report-aggregates-match-states]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-006
+    requirements: [FR-006]
+    title: report --last N limits aggregation to the latest N runs
+    given: a seeded repository with three runs where only run 0002 has a mutation score and run 0001 has waiting_human
+    when: report --last 1 --json is invoked
+    then: exit 0 reporting only run 0003 (total_runs=1, escalated=1, mutation_trend=[])
+    examples: [TR-0013]
+    invariants: [last-n-slices-tail]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-007
+    requirements: [FR-007]
+    title: approve rejects missing flags, bad answers, and missing runs
+    given: a seeded repository
+    when: approve is invoked without --accept-chg/--answer, with malformed --answer, or with an unknown run id
+    then: exit 2 with factory error diagnostic on stderr and empty stdout
+    examples: [TR-0014, TR-0015, TR-0016]
+    invariants: [invalid-approve-rejected]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-008
+    requirements: [FR-008]
+    title: resume is idempotent on delivered and rejects escalated or missing runs
+    given: a seeded repository containing delivered run 0002 and escalated run 0003
+    when: resume is invoked on 0002, 0003, and a missing run id
+    then: exit 0 for delivered run 0002; exit 2 with diagnostic for escalated run 0003 and missing run id
+    examples: [TR-0017, TR-0018, TR-0019]
+    invariants: [delivered-idempotent-escalated-blocked]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-009
+    requirements: [FR-009]
+    title: init rejects empty owner and invalid deliver enum
+    given: an empty repository
+    when: init is invoked with --owner "" or --deliver ftp
+    then: exit 2 with diagnostic on stderr without modifying the repository
+    examples: [TR-0020, TR-0021]
+    invariants: [invalid-init-blocked]
+    comparators: [exit_code, stdout, stderr]
+    since: 1
+
+  - id: BEH-FACTORY-010
+    requirements: [FR-010]
+    title: run and adopt reject invalid factory.yaml configurations
+    given: repositories whose factory.yaml has a path-escaping protected_extra or invalid deliver enum
+    when: run or adopt is invoked against them
+    then: exit 2 with config error diagnostic on stderr and empty stdout
+    examples: [TR-0022, TR-0023, TR-0024, TR-0025]
+    invariants: [unsafe-config-blocked-before-execution]
+    comparators: [exit_code, stdout, stderr]
+    since: 1

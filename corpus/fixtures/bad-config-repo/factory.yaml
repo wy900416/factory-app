@@ -1,0 +1,5 @@
+owner: tony
+bp_home: /opt/bp
+policy:
+  protected_extra:
+    - ../escape
