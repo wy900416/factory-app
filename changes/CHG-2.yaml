@@ -1,0 +1,13 @@
+change: CHG-2
+pack: factory/cli@2
+boundary: factory@1
+behaviors:
+  - BEH-FACTORY-002
+  - BEH-FACTORY-003
+  - BEH-FACTORY-005
+  - BEH-FACTORY-006
+  - BEH-FACTORY-008
+reason: add external RunStore observability fields (spec_review_attempts, approved_contract_digest, holdout_required, holdout_count, usage_summary, stage_durations) and cleanup CLI operation
+owner: tony
+status: accepted
+declared_at: 2026-12-24
