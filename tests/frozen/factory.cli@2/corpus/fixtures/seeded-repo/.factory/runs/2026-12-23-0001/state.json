@@ -1,0 +1,39 @@
+{
+  "run_id": "2026-12-23-0001",
+  "mode": "GREENFIELD",
+  "stage": "APPROVAL",
+  "status": "waiting_human",
+  "created_at": "2026-12-23T10:00:00Z",
+  "updated_at": "2026-12-23T10:05:00Z",
+  "feature_id": "001-echo",
+  "change_path": "changes/CHG-1.yaml",
+  "contract_attempts": 1,
+  "coding_attempts": 0,
+  "probe_attempts": 0,
+  "protected_violations": 0,
+  "human_minutes": 2.5,
+  "approved": false,
+  "answers": {},
+  "pending_decisions": [
+    {
+      "id": "Q-001",
+      "behavior": "BEH-ECHO-001",
+      "question": "Approve initial change scope CHG-1?",
+      "options": [
+        {
+          "id": "A",
+          "label": "Approve"
+        },
+        {
+          "id": "B",
+          "label": "Reject"
+        }
+      ]
+    }
+  ],
+  "escalation_reason": "chg_approval",
+  "escalation_summary": "Feature 001-echo: 1 behavior(s)",
+  "gate_failure_categories": {},
+  "mutation_score": null,
+  "metadata": {}
+}

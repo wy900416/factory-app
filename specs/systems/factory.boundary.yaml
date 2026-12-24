@@ -14,6 +14,7 @@ faces:
         - "approve RUN_ID --repo DIR [--answer ID=VALUE] [--accept-chg]"
         - "resume RUN_ID --repo DIR [--json]"
         - "report --repo DIR [--last N] [--json]"
+        - "cleanup --repo DIR [--run-id ID] [--json]"
       auth: none
   user:
     - surface: terminal

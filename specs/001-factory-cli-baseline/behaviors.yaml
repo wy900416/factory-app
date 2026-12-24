@@ -1,8 +1,8 @@
 pack: factory/cli
-version: 1
+version: 2
 boundary: factory@1
 owner: tony
-updated_at: 2026-12-23
+updated_at: 2026-12-24
 
 behaviors:
   - id: BEH-FACTORY-001

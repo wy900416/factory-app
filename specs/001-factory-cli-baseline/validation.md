@@ -1,6 +1,6 @@
 ---
 feature: 001-factory-cli-baseline
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 # Validation: 001-factory-cli-baseline
 
@@ -31,7 +31,7 @@ comparators on `exit_code`, `stdout`, and `stderr`.
 | Criterion | Evidence |
 |---|---|
 | SC-001 | `bp check --feature 001-factory-cli-baseline` reports 25 clean, 0 regression, exit 0. |
-| SC-002 | `python3 -m engine.frozen run tests/frozen/factory.cli@1 --source factory/cli.py` passes 25/25 case(s). |
+| SC-002 | `python3 -m engine.frozen run tests/frozen/factory.cli@2 --source factory/cli.py` passes 25/25 case(s). |
 | SC-003 | `bp reconcile --feature 001-factory-cli-baseline` reports 25 trace(s), 0 error(s), 0 warning(s). |
 | SC-004 | `bp spec check --strict` and `bp gate --base <approval_commit> --head HEAD` pass with 0 error(s), 0 warning(s). |
 
@@ -42,5 +42,5 @@ PYTHONPATH=/home/tony/Documents/deepseek-harness/behavior-pack python3 -m cli sp
 PYTHONPATH=/home/tony/Documents/deepseek-harness/behavior-pack python3 -m cli spec trace 001-factory-cli-baseline --root .
 PYTHONPATH=/home/tony/Documents/deepseek-harness/behavior-pack python3 -m cli check --feature 001-factory-cli-baseline --root .
 PYTHONPATH=/home/tony/Documents/deepseek-harness/behavior-pack python3 -m cli reconcile --feature 001-factory-cli-baseline --root .
-PYTHONPATH=/home/tony/Documents/deepseek-harness/behavior-pack python3 -m engine.frozen run tests/frozen/factory.cli@1 --source factory/cli.py
+PYTHONPATH=/home/tony/workspace/behavior-pack python3 -m engine.frozen run tests/frozen/factory.cli@2 --source factory/cli.py
 ```
