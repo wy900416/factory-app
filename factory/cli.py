@@ -83,6 +83,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         feature_id=args.feature,
         title=args.title,
         auto_approve=args.auto_approve,
+        keep_workspaces=args.keep_workspaces,
     )
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
     return _exit_for_state(state)
@@ -98,6 +99,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         feature_id=args.feature,
         title=args.title,
         auto_approve=args.auto_approve,
+        keep_workspaces=args.keep_workspaces,
     )
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
     return _exit_for_state(state)
@@ -147,9 +149,31 @@ def cmd_resume(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
     orch = Orchestrator(root, cfg)
-    state = orch.resume(args.run_id)
+    state = orch.resume(
+        args.run_id,
+        retry=args.retry,
+        extend_budget=args.extend_budget,
+        keep_workspaces=args.keep_workspaces,
+    )
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
     return _exit_for_state(state)
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    root = Path(args.repo).expanduser().resolve()
+    cfg = load_config(root, args.config)
+    orch = Orchestrator(root, cfg)
+    removed = orch.cleanup_workspaces(run_id=args.run_id)
+    _emit(
+        {"removed": removed},
+        as_json=args.json,
+        text=(
+            "\n".join(f"removed: {p}" for p in removed)
+            if removed
+            else "no temporary workspaces to remove"
+        ),
+    )
+    return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -186,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_adopt.add_argument("--feature", help="optional existing feature id")
     p_adopt.add_argument("--title", help="optional feature title")
     p_adopt.add_argument("--auto-approve", action="store_true")
+    p_adopt.add_argument("--keep-workspaces", action="store_true")
     p_adopt.add_argument("--json", action="store_true")
     p_adopt.set_defaults(func=cmd_adopt)
 
@@ -197,6 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--feature", help="optional target feature id")
     p_run.add_argument("--title", help="optional feature title")
     p_run.add_argument("--auto-approve", action="store_true")
+    p_run.add_argument("--keep-workspaces", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
@@ -215,12 +241,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--json", action="store_true")
     p_approve.set_defaults(func=cmd_approve)
 
-    p_resume = sub.add_parser("resume", help="resume a paused or approved run")
+    p_resume = sub.add_parser("resume", help="resume a paused, approved, or escalated run")
     p_resume.add_argument("run_id")
     p_resume.add_argument("--repo", default=".", help="target repository root")
     p_resume.add_argument("--config", help="optional path to factory.yaml")
+    p_resume.add_argument("--retry", action="store_true", help="allow resuming an escalated run")
+    p_resume.add_argument("--extend-budget", type=int, default=0, metavar="N", help="extend retry budget by N")
+    p_resume.add_argument("--keep-workspaces", action="store_true")
     p_resume.add_argument("--json", action="store_true")
     p_resume.set_defaults(func=cmd_resume)
+
+    p_cleanup = sub.add_parser("cleanup", help="remove temporary external worktrees for delivered/old runs")
+    p_cleanup.add_argument("--repo", default=".", help="target repository root")
+    p_cleanup.add_argument("--config", help="optional path to factory.yaml")
+    p_cleanup.add_argument("--run-id", help="clean only this run id")
+    p_cleanup.add_argument("--json", action="store_true")
+    p_cleanup.set_defaults(func=cmd_cleanup)
 
     p_report = sub.add_parser("report", help="show M5 metrics across recent runs")
     p_report.add_argument("--repo", default=".", help="target repository root")

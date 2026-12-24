@@ -17,7 +17,7 @@ from tests.helpers import TempWorkspace, git, init_git_repo
 REAL_BP = Path(
     os.environ.get(
         "FACTORY_REAL_BP_HOME",
-        "/home/tony/Documents/deepseek-harness/behavior-pack",
+        "/home/tony/workspace/behavior-pack",
     )
 )
 
@@ -32,7 +32,7 @@ class RealBehaviorPackIntegrationTests(unittest.TestCase):
         self.tw.cleanup()
 
     def test_real_bp_adopt_three_stage_protect_and_gate(self) -> None:
-        gate = GateRunner(REAL_BP, bp_commit="a964b87")
+        gate = GateRunner(REAL_BP, bp_commit="3c9b82f")
         info = gate.verify()
         self.assertTrue(info.version.startswith("bp "))
 

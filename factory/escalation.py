@@ -49,6 +49,29 @@ def extract_open_questions(spec_path: str | Path) -> list[DecisionItem]:
     return items
 
 
+def open_questions_to_decisions(open_questions: Sequence[dict[str, Any]]) -> list[DecisionItem]:
+    """Convert structured `bp spec check --json` open_questions into DecisionItems."""
+    items: list[DecisionItem] = []
+    for idx, oq in enumerate(open_questions, 1):
+        qid = str(oq.get("id") or f"OQ-{idx:03d}")
+        location = str(oq.get("location") or "").strip()
+        question = str(oq.get("question") or "").strip()
+        if not question:
+            continue
+        label_q = f"[{location}] {question}" if location else question
+        items.append(
+            DecisionItem(
+                id=qid,
+                question=label_q,
+                options=(
+                    DecisionOption(id="A", label="Clarify / provide answer via --answer"),
+                    DecisionOption(id="B", label="Defer / exclude from scope"),
+                ),
+            )
+        )
+    return items
+
+
 def build_contract_summary(
     repo_root: str | Path,
     feature_id: str,
@@ -153,7 +176,8 @@ def render_escalation_markdown(escalation: Escalation) -> str:
             lines.append("")
 
     answer_flags = " ".join(f"--answer {dec.id}=A" for dec in escalation.decisions)
-    accept_flag = " --accept-chg" if escalation.change_scope else ""
+    # Never suggest --accept-chg while open questions/decisions remain unresolved.
+    accept_flag = " --accept-chg" if (escalation.change_scope and not escalation.decisions) else ""
     lines += [
         "## How to Respond",
         "",

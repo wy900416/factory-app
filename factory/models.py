@@ -12,6 +12,7 @@ STAGES = (
     "INTAKE",
     "CLASSIFY",
     "CONTRACT",
+    "SPEC_REVIEW",
     "PROBE",
     "APPROVAL",
     "LAND_CONTRACT",
@@ -176,10 +177,12 @@ class RunState:
     contract_attempts: int = 0
     coding_attempts: int = 0
     probe_attempts: int = 0
+    spec_review_attempts: int = 0
     protected_violations: int = 0
     human_minutes: float = 0.0
     waiting_since: str | None = None
     approved: bool = False
+    approved_contract_digest: str | None = None
     answers: dict[str, str] = field(default_factory=dict)
     pending_decisions: list[dict[str, Any]] = field(default_factory=list)
     escalation_reason: str | None = None
@@ -189,8 +192,12 @@ class RunState:
     gate_failure_categories: dict[str, int] = field(default_factory=dict)
     mutation_score: float | None = None
     holdout_path: str | None = None
+    holdout_required: bool = False
+    holdout_count: int = 0
     last_failure_signature: str | None = None
     repeat_failure_count: int = 0
+    usage_summary: dict[str, Any] = field(default_factory=dict)
+    stage_durations: dict[str, float] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def touch(self) -> None:
@@ -219,10 +226,12 @@ class RunState:
                 "contract_attempts": self.contract_attempts,
                 "coding_attempts": self.coding_attempts,
                 "probe_attempts": self.probe_attempts,
+                "spec_review_attempts": self.spec_review_attempts,
                 "protected_violations": self.protected_violations,
                 "human_minutes": round(self.human_minutes, 3),
                 "waiting_since": self.waiting_since,
                 "approved": self.approved,
+                "approved_contract_digest": self.approved_contract_digest,
                 "answers": self.answers,
                 "pending_decisions": self.pending_decisions,
                 "escalation_reason": self.escalation_reason,
@@ -232,8 +241,12 @@ class RunState:
                 "gate_failure_categories": self.gate_failure_categories,
                 "mutation_score": self.mutation_score,
                 "holdout_path": self.holdout_path,
+                "holdout_required": self.holdout_required,
+                "holdout_count": self.holdout_count,
                 "last_failure_signature": self.last_failure_signature,
                 "repeat_failure_count": self.repeat_failure_count,
+                "usage_summary": self.usage_summary,
+                "stage_durations": self.stage_durations,
                 "metadata": self.metadata,
             }
         )
@@ -261,10 +274,12 @@ class RunState:
             contract_attempts=int(data.get("contract_attempts") or 0),
             coding_attempts=int(data.get("coding_attempts") or 0),
             probe_attempts=int(data.get("probe_attempts") or 0),
+            spec_review_attempts=int(data.get("spec_review_attempts") or 0),
             protected_violations=int(data.get("protected_violations") or 0),
             human_minutes=float(data.get("human_minutes") or 0.0),
             waiting_since=data.get("waiting_since"),
             approved=bool(data.get("approved", False)),
+            approved_contract_digest=data.get("approved_contract_digest"),
             answers=dict(data.get("answers") or {}),
             pending_decisions=list(data.get("pending_decisions") or []),
             escalation_reason=data.get("escalation_reason"),
@@ -277,7 +292,14 @@ class RunState:
             },
             mutation_score=data.get("mutation_score"),
             holdout_path=data.get("holdout_path"),
+            holdout_required=bool(data.get("holdout_required", False)),
+            holdout_count=int(data.get("holdout_count") or 0),
             last_failure_signature=data.get("last_failure_signature"),
             repeat_failure_count=int(data.get("repeat_failure_count") or 0),
+            usage_summary=dict(data.get("usage_summary") or {}),
+            stage_durations={
+                str(k): float(v)
+                for k, v in (data.get("stage_durations") or {}).items()
+            },
             metadata=dict(data.get("metadata") or {}),
         )

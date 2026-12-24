@@ -21,14 +21,28 @@ class OrchestratorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tw.cleanup()
 
-    def _cfg(self, *, probe: str = "never", holdout: bool = True, deliver: str = "branch", stuck: int = 3) -> FactoryConfig:
+    def _cfg(
+        self,
+        *,
+        probe: str = "never",
+        holdout: bool = True,
+        require_holdout: bool = False,
+        deliver: str = "branch",
+        stuck: int = 3,
+    ) -> FactoryConfig:
         return FactoryConfig(
             owner="tony",
             bp_home=self.bp_dir,
             bp_commit=self.bp_commit,
             deliver=deliver,
             budgets=BudgetsConfig(contract_attempts=3, coding_attempts=6, stuck_repeat_limit=stuck),
-            policy=PolicyConfig(probe=probe, holdout=holdout),
+            policy=PolicyConfig(
+                probe=probe,
+                holdout=holdout,
+                require_holdout=require_holdout,
+                auto_mutants=False,
+                verify_discriminating=False,
+            ),
         )
 
     def test_adopt_flow_three_stage_and_source_revert(self) -> None:

@@ -200,8 +200,6 @@ def main(argv=None):
             print(f"# Prompt stage={stage} feature={fid}")
             return 0
         if sub == "check":
-            features = [a for a in args[2:] if not a.startswith("--") and a != str(root)]
-            # Better filter: skip value after --root
             cleaned = []
             skip = False
             for a in args[2:]:
@@ -217,6 +215,7 @@ def main(argv=None):
             specs = root / "specs"
             fids = cleaned or sorted(p.name for p in specs.iterdir() if p.is_dir() and re.match(r"^\d{3}-", p.name))
             feat_reports = []
+            all_oqs = []
             total_errors = 0
             for fid in fids:
                 fdir = specs / fid
@@ -225,10 +224,19 @@ def main(argv=None):
                     issues.append({"level": "error", "code": "missing_behaviors", "message": f"{fid}: missing behaviors.yaml"})
                 if not (fdir / "corpus.jsonl").is_file():
                     issues.append({"level": "error", "code": "missing_corpus", "message": f"{fid}: missing corpus.jsonl"})
+                f_oqs = []
+                spec_md = fdir / "spec.md"
+                if spec_md.is_file():
+                    for lineno, line in enumerate(spec_md.read_text(encoding="utf-8").splitlines(), 1):
+                        m = re.match(r"^\s*(?:[-*]|\d+\.)\s+\[\s\]\s+(.*\S)\s*$", line)
+                        if m:
+                            oq = {"id": f"OQ-{len(f_oqs)+1:03d}", "location": f"specs/{fid}/spec.md:{lineno}", "question": m.group(1).strip()}
+                            f_oqs.append(oq)
+                            all_oqs.append({"feature": fid, **oq})
                 errs = sum(1 for i in issues if i["level"] == "error")
                 total_errors += errs
-                feat_reports.append({"feature": fid, "issues": issues, "errors": errs, "warnings": 0})
-            print(json.dumps({"root": str(root), "constitution": {"issues": []}, "roadmap": {"issues": []}, "features": feat_reports, "summary": {"features": len(fids), "errors": total_errors, "warnings": 0}}))
+                feat_reports.append({"feature": fid, "issues": issues, "open_questions": f_oqs, "errors": errs, "warnings": 0})
+            print(json.dumps({"root": str(root), "constitution": {"issues": []}, "roadmap": {"issues": []}, "features": feat_reports, "open_questions": all_oqs, "summary": {"features": len(fids), "errors": total_errors, "warnings": 0, "open_questions": len(all_oqs)}}))
             return 1 if total_errors else 0
     if cmd == "discover":
         fid = _arg(args, "--feature")
@@ -305,48 +313,95 @@ def main(argv=None):
         return 1 if divergences else 0
     if cmd == "protect":
         root = Path(_arg(args, "--root", ".")).resolve()
+        pre_app = _arg(args, "--pre-approval")
+        approval = _arg(args, "--approval")
         base = _arg(args, "--base")
         head = _arg(args, "--head", "HEAD")
-        res = _run_protect(root, base, head)
+        if pre_app and approval:
+            res = _run_protect(root, approval, base if base else head)
+            seg1 = subprocess.run(["git", "diff", "--name-only", pre_app, approval], cwd=str(root), capture_output=True, text=True, check=False)
+            for p in seg1.stdout.splitlines():
+                if p and not re.match(r"^changes/CHG-[A-Za-z0-9._-]+\.ya?ml$", p):
+                    res["errors"].append(f"approval segment forbidden change: {p}")
+            if base and base != head:
+                seg3 = subprocess.run(["git", "diff", "--name-only", base, head], cwd=str(root), capture_output=True, text=True, check=False)
+                for p in seg3.stdout.splitlines():
+                    if p.startswith(("specs/", "tests/frozen/", "changes/", "ledger/", "corpus/")):
+                        res["errors"].append(f"candidate segment forbidden change: {p}")
+            res["ok"] = not res["errors"]
+        else:
+            res = _run_protect(root, base, head)
         print(json.dumps(res))
         return 0 if res["ok"] else 1
     if cmd == "gate":
         root = Path(_arg(args, "--root", ".")).resolve()
         base = _arg(args, "--base")
-        head = _arg(args, "--head", "HEAD")
-        checks = []
-        if base:
-            prot = _run_protect(root, base, head)
-            checks.append({"name": "protect", "ok": prot["ok"], "detail": f"{len(prot['errors'])} error(s)", "errors": prot["errors"]})
-        specs = root / "specs"
-        fids = sorted(p.name for p in specs.iterdir() if p.is_dir() and re.match(r"^\d{3}-", p.name)) if specs.is_dir() else []
-        spec_errs = []
-        for fid in fids:
-            if not (specs / fid / "behaviors.yaml").is_file():
-                spec_errs.append(f"{fid}: missing behaviors.yaml")
-        checks.append({"name": "spec-check", "ok": not spec_errs, "detail": f"{len(fids)} feature(s)", "errors": spec_errs})
-        # Check accepted features on roadmap.
-        road = specs / "roadmap.md"
-        accepted = []
-        if road.is_file():
-            for line in road.read_text(encoding="utf-8").splitlines():
-                if "|" in line and "accepted" in line.lower():
-                    parts = [p.strip(" `*") for p in line.strip("| ").split("|")]
-                    if len(parts) >= 3 and parts[2].lower() == "accepted":
-                        accepted.append(parts[1])
-        for fid in accepted:
-            if (specs / fid / "behaviors.yaml").is_file():
-                ev = _eval_feature(root, fid)
-                errs = [f"{r['trace']} ({r['behavior']}): regression" for r in ev["results"] if r["class"] == "regression"]
-                checks.append({"name": f"check:{fid}", "ok": ev["exit_code"] == 0, "detail": f"{ev['summary']['clean']} clean, {ev['summary']['regression']} regression", "errors": errs})
-                checks.append({"name": f"reconcile:{fid}", "ok": True, "detail": "ok", "errors": []})
-                pack = yaml.safe_load((specs / fid / "behaviors.yaml").read_text(encoding="utf-8"))
-                sname = f"{pack['pack'].replace('/', '.')}@{pack['version']}"
-                sdir = root / "tests" / "frozen" / sname
-                checks.append({"name": f"frozen:{sname}", "ok": sdir.is_dir() and ev["exit_code"] == 0, "detail": "pass" if (sdir.is_dir() and ev["exit_code"] == 0) else "fail", "errors": errs})
-        ok = all(c["ok"] for c in checks)
-        print(json.dumps({"root": str(root), "base": base, "head": head, "ok": ok, "exit_code": 0 if ok else 1, "features": accepted, "summary": {"total": len(checks), "passed": sum(1 for c in checks if c["ok"]), "failed": sum(1 for c in checks if not c["ok"])}, "checks": checks}))
-        return 0 if ok else 1
+        head = _arg(args, "--head")
+        holdout = _arg(args, "--holdout")
+        checkout_head = "--checkout-head" in args
+        req_features = []
+        for i, a in enumerate(args):
+            if a == "--feature" and i + 1 < len(args):
+                req_features.append(args[i + 1])
+
+        tmp_export = None
+        exec_root = root
+        if checkout_head and head:
+            import io, tarfile, tempfile
+            tmp_export = tempfile.TemporaryDirectory(prefix="fake-bp-head-")
+            exec_root = Path(tmp_export.name)
+            arch = subprocess.run(["git", "archive", "--format=tar", head], cwd=str(root), capture_output=True, check=False)
+            if arch.returncode == 0 and arch.stdout:
+                with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
+                    tf.extractall(exec_root)
+
+        try:
+            checks = []
+            if base:
+                prot = _run_protect(root, base, head or "HEAD")
+                checks.append({"name": "protect", "ok": prot["ok"], "detail": f"{len(prot['errors'])} error(s)", "errors": prot["errors"]})
+            specs = exec_root / "specs"
+            fids = sorted(p.name for p in specs.iterdir() if p.is_dir() and re.match(r"^\d{3}-", p.name)) if specs.is_dir() else []
+            spec_errs = []
+            for fid in fids:
+                if not (specs / fid / "behaviors.yaml").is_file():
+                    spec_errs.append(f"{fid}: missing behaviors.yaml")
+            checks.append({"name": "spec-check", "ok": not spec_errs, "detail": f"{len(fids)} feature(s)", "errors": spec_errs})
+            road = specs / "roadmap.md"
+            targets = []
+            if road.is_file():
+                for line in road.read_text(encoding="utf-8").splitlines():
+                    if "|" in line and "accepted" in line.lower():
+                        parts = [p.strip(" `*") for p in line.strip("| ").split("|")]
+                        if len(parts) >= 3 and parts[2].lower() == "accepted":
+                            targets.append(parts[1])
+            for fid in req_features:
+                if fid not in targets:
+                    targets.append(fid)
+            for fid in targets:
+                if (specs / fid / "behaviors.yaml").is_file():
+                    ev = _eval_feature(exec_root, fid)
+                    errs = [f"{r['trace']} ({r['behavior']}): regression" for r in ev["results"] if r["class"] == "regression"]
+                    checks.append({"name": f"check:{fid}", "ok": ev["exit_code"] == 0, "detail": f"{ev['summary']['clean']} clean, {ev['summary']['regression']} regression", "errors": errs})
+                    checks.append({"name": f"reconcile:{fid}", "ok": True, "detail": "ok", "errors": []})
+                    pack = yaml.safe_load((specs / fid / "behaviors.yaml").read_text(encoding="utf-8"))
+                    sname = f"{pack['pack'].replace('/', '.')}@{pack['version']}"
+                    sdir = exec_root / "tests" / "frozen" / sname
+                    checks.append({"name": f"frozen:{sname}", "ok": sdir.is_dir() and ev["exit_code"] == 0, "detail": "pass" if (sdir.is_dir() and ev["exit_code"] == 0) else "fail", "errors": errs})
+                    if holdout:
+                        hp = Path(holdout)
+                        if not hp.is_file():
+                            checks.append({"name": f"holdout:{fid}", "ok": False, "detail": "missing holdout", "errors": [f"{fid}: missing holdout"]})
+                        else:
+                            hev = _eval_feature(exec_root, fid, corpus_override=str(hp))
+                            h_errs = [f"{r['behavior']}: regression" for r in hev["results"] if r["class"] != "clean"]
+                            checks.append({"name": f"holdout:{fid}", "ok": hev["exit_code"] == 0, "detail": f"{hev['summary']['clean']} clean", "errors": h_errs})
+            ok = bool(checks) and all(c["ok"] for c in checks)
+            print(json.dumps({"root": str(root), "base": base, "head": head, "ok": ok, "exit_code": 0 if ok else 1, "features": targets, "summary": {"total": len(checks), "passed": sum(1 for c in checks if c["ok"]), "failed": sum(1 for c in checks if not c["ok"])}, "checks": checks}))
+            return 0 if ok else 1
+        finally:
+            if tmp_export is not None:
+                tmp_export.cleanup()
     if cmd == "metrics":
         print(json.dumps({"suite": "fake@1", "cases": 1, "mutation_score": 0.9}))
         return 0
@@ -524,9 +579,21 @@ def write_sample_contract(
 
 class TempWorkspace:
     def __init__(self) -> None:
+        import os
+
         self.tmp = Path(tempfile.mkdtemp(prefix="factory-test-"))
+        self.state_dir = self.tmp / "factory-state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._prev_state_dir = os.environ.get("FACTORY_STATE_DIR")
+        os.environ["FACTORY_STATE_DIR"] = str(self.state_dir)
 
     def cleanup(self) -> None:
+        import os
+
+        if self._prev_state_dir is None:
+            os.environ.pop("FACTORY_STATE_DIR", None)
+        else:
+            os.environ["FACTORY_STATE_DIR"] = self._prev_state_dir
         # Remove any git worktrees before deleting directory.
         for child in self.tmp.iterdir():
             if (child / ".git").is_dir():

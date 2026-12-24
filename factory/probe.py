@@ -209,8 +209,60 @@ def run_probe(
                     expected_mismatches[label].add(str(res.get("behavior") or ""))
 
     if diff.divergences:
+        # Activate request_text: if the original requirement explicitly states
+        # one probe's behavior (matching concrete output tokens that the other
+        # probe lacks), auto-tighten the contract instead of escalating.
+        req_lower = (request_text or "").casefold()
+        tighten_notes: list[str] = []
+        unresolved_divs: list[dict[str, Any]] = []
+        if req_lower.strip():
+            for div in diff.divergences:
+                beh = str(div.get("behavior") or "")
+                trace = str(div.get("trace") or "")
+                pairs = div.get("pairs") or []
+                resolved_by_req = False
+                if pairs and pairs[0].get("differences"):
+                    first_diff = pairs[0]["differences"][0]
+                    if isinstance(first_diff, dict):
+                        val_a = str(first_diff.get("a") or first_diff.get("expected") or "").strip()
+                        val_b = str(first_diff.get("b") or first_diff.get("actual") or "").strip()
+                    else:
+                        val_a, val_b = "", ""
+                    a_hit = bool(val_a) and len(val_a) >= 2 and val_a.casefold() in req_lower
+                    b_hit = bool(val_b) and len(val_b) >= 2 and val_b.casefold() in req_lower
+                    if a_hit and not b_hit:
+                        tighten_notes.append(
+                            f"- `{beh}` ({trace}): `request.md` specifies {val_a!r} (not {val_b!r}); tighten contract to enforce {val_a!r}."
+                        )
+                        resolved_by_req = True
+                    elif b_hit and not a_hit:
+                        tighten_notes.append(
+                            f"- `{beh}` ({trace}): `request.md` specifies {val_b!r} (not {val_a!r}); tighten contract to enforce {val_b!r}."
+                        )
+                        resolved_by_req = True
+                if not resolved_by_req:
+                    unresolved_divs.append(div)
+        else:
+            unresolved_divs = list(diff.divergences)
+
+        if tighten_notes and not unresolved_divs:
+            return ProbeOutcome(
+                status="auto_tighten",
+                summary=(
+                    f"probe divergence resolved automatically by request.md "
+                    f"({len(tighten_notes)} behavior(s))"
+                ),
+                tighten_feedback=(
+                    "## Probe Divergence Resolved by Original Request\n\n"
+                    "Independent probes diverged, but `request.md` already specifies the intended behavior:\n\n"
+                    + "\n".join(tighten_notes)
+                ),
+                diff_report=diff.to_dict(),
+                ambiguity_rate=diff.ambiguity_rate,
+            )
+
         decisions: list[DecisionItem] = []
-        for idx, div in enumerate(diff.divergences, 1):
+        for idx, div in enumerate(unresolved_divs or diff.divergences, 1):
             beh = str(div.get("behavior") or "")
             trace = str(div.get("trace") or "")
             pairs = div.get("pairs") or []

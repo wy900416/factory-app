@@ -54,6 +54,7 @@ DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
 
 DELIVER_MODES = ("pr", "branch", "local-commit")
 PROBE_POLICIES = ("auto", "always", "never")
+SPEC_REVIEW_POLICIES = ("auto", "always", "never")
 SANDBOX_MODES = ("none", "bwrap")
 
 
@@ -91,6 +92,7 @@ class DriversConfig:
     contract: str = "copilot-headless"
     coding: str = "copilot-headless"
     probe: tuple[str, ...] = ("copilot-headless", "grok-headless")
+    reviewer: str | None = None
     options: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -98,6 +100,7 @@ class DriversConfig:
             "contract": self.contract,
             "coding": self.coding,
             "probe": list(self.probe),
+            "reviewer": self.reviewer,
             "options": self.options,
         }
 
@@ -108,6 +111,7 @@ class BudgetsConfig:
     coding_attempts: int = 8
     agent_timeout_s: int = 1800
     probe_attempts: int = 1
+    spec_review_attempts: int = 2
     feedback_max_bytes: int = 6144
     stuck_repeat_limit: int = 3
 
@@ -117,6 +121,7 @@ class BudgetsConfig:
             "coding_attempts": self.coding_attempts,
             "agent_timeout_s": self.agent_timeout_s,
             "probe_attempts": self.probe_attempts,
+            "spec_review_attempts": self.spec_review_attempts,
             "feedback_max_bytes": self.feedback_max_bytes,
             "stuck_repeat_limit": self.stuck_repeat_limit,
         }
@@ -126,20 +131,30 @@ class BudgetsConfig:
 class PolicyConfig:
     auto_approve_additive: bool = False
     probe: str = "auto"
+    spec_review: str = "auto"
     sandbox: str = "none"
     protected_extra: tuple[str, ...] = ()
     env_allowlist: tuple[str, ...] = ()
     holdout: bool = True
+    require_holdout: bool = True
+    auto_mutants: bool = True
+    min_mutation_score: float = 0.0
+    verify_discriminating: bool = True
     approval_author: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "auto_approve_additive": self.auto_approve_additive,
             "probe": self.probe,
+            "spec_review": self.spec_review,
             "sandbox": self.sandbox,
             "protected_extra": list(self.protected_extra),
             "env_allowlist": list(self.env_allowlist),
             "holdout": self.holdout,
+            "require_holdout": self.require_holdout,
+            "auto_mutants": self.auto_mutants,
+            "min_mutation_score": self.min_mutation_score,
+            "verify_discriminating": self.verify_discriminating,
             "approval_author": self.approval_author,
         }
 
@@ -216,10 +231,18 @@ def _parse_drivers(raw: Any) -> DriversConfig:
         if not isinstance(value, dict):
             raise ConfigError(f"drivers.options.{name}: must be a mapping")
         options[str(name)] = dict(value)
+    reviewer_raw = raw.get("reviewer")
+    if reviewer_raw is not None:
+        if not isinstance(reviewer_raw, str) or not reviewer_raw.strip():
+            raise ConfigError("drivers.reviewer: must be a non-empty string or null")
+        reviewer = reviewer_raw.strip()
+    else:
+        reviewer = None
     return DriversConfig(
         contract=contract.strip(),
         coding=coding.strip(),
         probe=tuple(item.strip() for item in probe_raw),
+        reviewer=reviewer,
         options=options,
     )
 
@@ -234,6 +257,7 @@ def _parse_budgets(raw: Any) -> BudgetsConfig:
         coding_attempts=_positive_int(raw, "coding_attempts", 8),
         agent_timeout_s=_positive_int(raw, "agent_timeout_s", 1800),
         probe_attempts=_positive_int(raw, "probe_attempts", 1, minimum=0),
+        spec_review_attempts=_positive_int(raw, "spec_review_attempts", 2, minimum=0),
         feedback_max_bytes=_positive_int(raw, "feedback_max_bytes", 6144, minimum=256),
         stuck_repeat_limit=_positive_int(raw, "stuck_repeat_limit", 3, minimum=2),
     )
@@ -250,6 +274,11 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     probe = raw.get("probe", "auto")
     if probe not in PROBE_POLICIES:
         raise ConfigError(f"policy.probe: must be one of {PROBE_POLICIES}, got {probe!r}")
+    spec_review = raw.get("spec_review", "auto")
+    if spec_review not in SPEC_REVIEW_POLICIES:
+        raise ConfigError(
+            f"policy.spec_review: must be one of {SPEC_REVIEW_POLICIES}, got {spec_review!r}"
+        )
     sandbox = raw.get("sandbox", "none")
     if sandbox not in SANDBOX_MODES:
         raise ConfigError(f"policy.sandbox: must be one of {SANDBOX_MODES}, got {sandbox!r}")
@@ -268,6 +297,23 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     holdout = raw.get("holdout", True)
     if not isinstance(holdout, bool):
         raise ConfigError("policy.holdout: must be a boolean")
+    require_holdout = raw.get("require_holdout", True)
+    if not isinstance(require_holdout, bool):
+        raise ConfigError("policy.require_holdout: must be a boolean")
+    auto_mutants = raw.get("auto_mutants", True)
+    if not isinstance(auto_mutants, bool):
+        raise ConfigError("policy.auto_mutants: must be a boolean")
+    min_mut_raw = raw.get("min_mutation_score", 0.0)
+    if isinstance(min_mut_raw, bool) or not isinstance(min_mut_raw, (int, float)):
+        raise ConfigError("policy.min_mutation_score: must be a float between 0.0 and 1.0")
+    min_mutation_score = float(min_mut_raw)
+    if not (0.0 <= min_mutation_score <= 1.0):
+        raise ConfigError(
+            f"policy.min_mutation_score: must be between 0.0 and 1.0, got {min_mutation_score}"
+        )
+    verify_disc = raw.get("verify_discriminating", True)
+    if not isinstance(verify_disc, bool):
+        raise ConfigError("policy.verify_discriminating: must be a boolean")
     approval_author = raw.get("approval_author")
     if approval_author is not None:
         if not isinstance(approval_author, str) or not approval_author.strip():
@@ -276,10 +322,15 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     return PolicyConfig(
         auto_approve_additive=auto_approve,
         probe=probe,
+        spec_review=spec_review,
         sandbox=sandbox,
         protected_extra=protected_extra,
         env_allowlist=tuple(item.strip() for item in env_raw),
         holdout=holdout,
+        require_holdout=require_holdout,
+        auto_mutants=auto_mutants,
+        min_mutation_score=min_mutation_score,
+        verify_discriminating=verify_disc,
         approval_author=approval_author,
     )
 
@@ -396,6 +447,7 @@ def init_config_file(
             "contract": contract_driver,
             "coding": coding_driver,
             "probe": list(probe_drivers),
+            "reviewer": None,
             "options": {},
         },
         "budgets": {
@@ -403,16 +455,22 @@ def init_config_file(
             "coding_attempts": 8,
             "agent_timeout_s": 1800,
             "probe_attempts": 1,
+            "spec_review_attempts": 2,
             "feedback_max_bytes": 6144,
             "stuck_repeat_limit": 3,
         },
         "policy": {
             "auto_approve_additive": False,
             "probe": "auto",
+            "spec_review": "auto",
             "sandbox": "none",
             "protected_extra": [],
             "env_allowlist": [],
             "holdout": True,
+            "require_holdout": True,
+            "auto_mutants": True,
+            "min_mutation_score": 0.0,
+            "verify_discriminating": True,
             "approval_author": None,
         },
     }

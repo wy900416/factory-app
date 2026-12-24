@@ -12,7 +12,11 @@ from typing import Any, Literal, Protocol, Sequence
 
 from factory.config import DEFAULT_ENV_ALLOWLIST
 
-Role = Literal["contract", "coding", "probe"]
+Role = Literal["contract", "coding", "probe", "reviewer"]
+
+
+class SandboxError(RuntimeError):
+    """Raised when sandboxed execution is required but unavailable or fails to launch."""
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,7 @@ class ToolPolicy:
     available_tools: tuple[str, ...] = ()
     excluded_tools: tuple[str, ...] = ()
     read_only_paths: tuple[str, ...] = ()
+    masked_paths: tuple[str, ...] = ()
     sandbox: str = "none"
 
 
@@ -75,15 +80,22 @@ def wrap_with_bwrap(
     workdir: Path,
     read_only_paths: Sequence[str] = (),
     *,
+    masked_paths: Sequence[str] = (),
     bwrap_binary: str | None = None,
 ) -> list[str]:
-    """Wrap command in bubblewrap (L1 defense-in-depth) if bwrap is available.
+    """Wrap command in bubblewrap (L1 isolation) — FAIL-CLOSED.
 
-    Falls back to the unwrapped command when bwrap is not installed.
+    Raises SandboxError when `bwrap` is not installed. Never falls back to
+    un-sandboxed execution. Masks all existing `masked_paths` (such as
+    `FACTORY_STATE_DIR/runs` containing private holdout/transcripts) with
+    `--tmpfs` before binding `workdir`.
     """
     bwrap = bwrap_binary or shutil.which("bwrap")
     if not bwrap:
-        return list(cmd)
+        raise SandboxError(
+            "policy.sandbox='bwrap' requested, but `bwrap` is not installed; "
+            "refusing to fall back to unsandboxed execution"
+        )
     wd = workdir.resolve()
     wrapped: list[str] = [
         bwrap,
@@ -96,10 +108,18 @@ def wrap_with_bwrap(
         "/proc",
         "--tmpfs",
         "/tmp",
-        "--bind",
-        str(wd),
-        str(wd),
     ]
+    for raw_mask in masked_paths:
+        if not raw_mask:
+            continue
+        mask_path = Path(raw_mask).expanduser().resolve()
+        if not mask_path.exists():
+            continue
+        # Never mask workdir itself or any of its ancestors.
+        if mask_path == wd or mask_path in wd.parents:
+            continue
+        wrapped += ["--tmpfs", str(mask_path)]
+    wrapped += ["--bind", str(wd), str(wd)]
     for rel in read_only_paths:
         target = (wd / rel).resolve()
         try:
@@ -132,7 +152,12 @@ def run_subprocess_driver(
     transcript_path = _default_transcript_path(task)
     final_cmd = list(cmd)
     if task.tool_policy.sandbox == "bwrap":
-        final_cmd = wrap_with_bwrap(final_cmd, task.workdir, task.tool_policy.read_only_paths)
+        final_cmd = wrap_with_bwrap(
+            final_cmd,
+            task.workdir,
+            task.tool_policy.read_only_paths,
+            masked_paths=task.tool_policy.masked_paths,
+        )
     env = filter_env(task.env, allowlist=task.env_allowlist)
 
     started = time.monotonic()
@@ -165,6 +190,9 @@ def run_subprocess_driver(
     except OSError as exc:
         exit_code = 1
         stderr = f"{driver_name}: failed to execute: {exc}"
+
+    if task.tool_policy.sandbox == "bwrap" and exit_code != 0 and "bwrap:" in stderr:
+        raise SandboxError(f"bwrap sandbox failed to launch: {stderr.strip()}")
 
     duration_s = round(time.monotonic() - started, 3)
     transcript = "\n".join(

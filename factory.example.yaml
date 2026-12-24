@@ -3,7 +3,7 @@
 
 owner: tony
 bp_home: ~/Documents/deepseek-harness/behavior-pack
-bp_commit: a964b87
+bp_commit: 3c9b82f
 # Set true to reject newer commits in bp_home instead of warning on descendants.
 bp_pin_strict: false
 
@@ -16,6 +16,7 @@ drivers:
   probe:
     - copilot-headless
     - grok-headless
+  reviewer: null       # optional independent reviewer driver
   # Optional per-driver overrides (executable, extra_args, model, etc.)
   options: {}
 
@@ -24,16 +25,22 @@ budgets:
   coding_attempts: 8
   agent_timeout_s: 1800
   probe_attempts: 1
+  spec_review_attempts: 2
   feedback_max_bytes: 6144
   stuck_repeat_limit: 3
 
 policy:
   auto_approve_additive: false
   probe: auto          # auto | always | never
-  sandbox: none        # none | bwrap
+  spec_review: auto    # auto | always | never
+  sandbox: none        # none | bwrap (bwrap fails closed if unavailable)
   protected_extra: []
   # Optional extra environment variables passed to agent drivers.
   env_allowlist: []
   holdout: true
+  require_holdout: true
+  auto_mutants: true
+  min_mutation_score: 0.0
+  verify_discriminating: true
   # Optional author string for Commit 1 when approve runs in non-local mode.
   approval_author: null

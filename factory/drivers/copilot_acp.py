@@ -8,7 +8,9 @@ never as the security boundary. L2 protected-path diff checks and L3 trusted
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -117,9 +119,28 @@ class CopilotAcpDriver:
                 },
             )
 
+    def _start_reader(self, proc: subprocess.Popen[str]) -> tuple[queue.Queue[str | None], threading.Thread]:
+        assert proc.stdout is not None
+        out_q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in iter(proc.stdout.readline, ""):
+                    out_q.put(line)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                out_q.put(None)
+
+        thread = threading.Thread(target=_reader, daemon=True)
+        thread.start()
+        return out_q, thread
+
     def _rpc_call(
         self,
         proc: subprocess.Popen[str],
+        out_q: queue.Queue[str | None],
         req_id: int,
         method: str,
         params: dict[str, Any],
@@ -131,10 +152,14 @@ class CopilotAcpDriver:
         assert proc.stdout is not None
         self._send(proc, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         while True:
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(f"ACP request {method} timed out after {task.timeout_s}s")
-            line = proc.stdout.readline()
-            if not line:
+            try:
+                line = out_q.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(f"ACP request {method} timed out after {task.timeout_s}s") from exc
+            if line is None:
                 raise EOFError(f"ACP server closed stdout while waiting for {method}")
             raw = line.strip()
             if not raw:
@@ -174,7 +199,12 @@ class CopilotAcpDriver:
 
         cmd = self.build_command()
         if task.tool_policy.sandbox == "bwrap":
-            cmd = wrap_with_bwrap(cmd, task.workdir, task.tool_policy.read_only_paths)
+            cmd = wrap_with_bwrap(
+                cmd,
+                task.workdir,
+                task.tool_policy.read_only_paths,
+                masked_paths=task.tool_policy.masked_paths,
+            )
         env = filter_env(task.env, allowlist=task.env_allowlist)
 
         started = time.monotonic()
@@ -198,8 +228,10 @@ class CopilotAcpDriver:
                 encoding="utf-8",
                 errors="replace",
             )
+            out_q, _reader_thread = self._start_reader(proc)
             self._rpc_call(
                 proc,
+                out_q,
                 1,
                 "initialize",
                 {"protocolVersion": 1, "clientCapabilities": {}},
@@ -210,6 +242,7 @@ class CopilotAcpDriver:
             )
             session = self._rpc_call(
                 proc,
+                out_q,
                 2,
                 "session/new",
                 {"cwd": str(task.workdir), "mcpServers": []},
@@ -223,6 +256,7 @@ class CopilotAcpDriver:
                 raise RuntimeError(f"ACP session/new returned no sessionId: {session}")
             prompt_result = self._rpc_call(
                 proc,
+                out_q,
                 3,
                 "session/prompt",
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": task.prompt}]},

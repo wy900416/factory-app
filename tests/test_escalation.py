@@ -63,7 +63,20 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual(raw["decisions"][0]["options"][0]["source"], "probe-a")
         md = md_path.read_text(encoding="utf-8")
         self.assertIn("factory approve 2026-12-23-0001", md)
-        self.assertIn("--accept-chg", md)
+        self.assertIn("--answer Q-001=A", md)
+        self.assertNotIn("--accept-chg", md)
+
+        # Pure chg_approval with zero pending decisions suggests --accept-chg.
+        esc_approve = Escalation(
+            run_id="2026-12-23-0001",
+            reason="chg_approval",
+            summary=summary,
+            decisions=(),
+            change_scope=scope,
+            behaviors_summary=tuple(behaviors),
+        )
+        _, md_approve_path = write_escalation(self.tw.tmp / "run-approve", esc_approve)
+        self.assertIn("--accept-chg", md_approve_path.read_text(encoding="utf-8"))
 
         loaded = load_escalation(run_dir)
         self.assertIsNotNone(loaded)

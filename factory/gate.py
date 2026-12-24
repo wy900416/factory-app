@@ -73,10 +73,11 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheckItem, ...] = field(default_factory=tuple)
+    mutation_score: float | None = None
 
     @property
     def ok(self) -> bool:
-        return all(check.ok for check in self.checks)
+        return bool(self.checks) and all(check.ok for check in self.checks)
 
     @property
     def exit_code(self) -> int:
@@ -84,7 +85,7 @@ class GateReport:
 
     def to_dict(self) -> dict[str, Any]:
         passed = sum(1 for check in self.checks if check.ok)
-        return {
+        data: dict[str, Any] = {
             "root": self.root,
             "base": self.base,
             "head": self.head,
@@ -98,6 +99,9 @@ class GateReport:
             },
             "checks": [check.to_dict() for check in self.checks],
         }
+        if self.mutation_score is not None:
+            data["mutation_score"] = self.mutation_score
+        return data
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,7 @@ class SpecCheckReport:
     errors: int
     warnings: int
     raw: dict[str, Any]
+    open_questions: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return self.raw
@@ -406,8 +411,18 @@ class GateRunner:
         summary = data.get("summary") or {}
         errors = int(summary.get("errors") or 0)
         warnings = int(summary.get("warnings") or 0)
-        ok = proc.returncode == 0 and errors == 0 and (not strict or warnings == 0)
-        return SpecCheckReport(ok=ok, errors=errors, warnings=warnings, raw=data)
+        oqs_raw = data.get("open_questions") or []
+        open_questions = tuple(
+            item for item in oqs_raw if isinstance(item, dict)
+        )
+        ok = proc.returncode == 0 and errors == 0 and (not strict or (warnings == 0 and not open_questions))
+        return SpecCheckReport(
+            ok=ok,
+            errors=errors,
+            warnings=warnings,
+            raw=data,
+            open_questions=open_questions,
+        )
 
     def spec_prompt(
         self,
@@ -463,10 +478,19 @@ class GateRunner:
         feature: str,
         *,
         out: str | Path | None = None,
+        holdout_out: str | Path | None = None,
+        require_holdout: bool = False,
+        verify_discriminating: bool = False,
     ) -> str:
         argv = ["freeze", "--root", str(Path(root).resolve()), "--feature", feature]
         if out is not None:
             argv += ["--out", str(Path(out).resolve())]
+        if holdout_out is not None:
+            argv += ["--holdout-out", str(Path(holdout_out).resolve())]
+        if require_holdout:
+            argv.append("--require-holdout")
+        if verify_discriminating:
+            argv.append("--verify-discriminating")
         proc = self._run_bp(argv)
         if proc.returncode != 0:
             raise GateExecutionError(
@@ -597,22 +621,28 @@ class GateRunner:
     def protect(
         self,
         root: str | Path,
-        base: str,
+        base: str | None = None,
         head: str = "HEAD",
         *,
+        pre_approval: str | None = None,
+        approval: str | None = None,
         timeout_s: int = 120,
     ) -> ProtectReport:
         argv = [
             "protect",
             "--root",
             str(Path(root).resolve()),
-            "--base",
-            base,
-            "--head",
-            head,
             "--format",
             "json",
         ]
+        if pre_approval:
+            argv += ["--pre-approval", pre_approval]
+        if approval:
+            argv += ["--approval", approval]
+        if base:
+            argv += ["--base", base]
+        if head:
+            argv += ["--head", head]
         proc = self._run_bp(argv, timeout_s=timeout_s)
         if proc.returncode not in (0, 1):
             raise GateExecutionError(
@@ -632,7 +662,12 @@ class GateRunner:
         root: str | Path,
         *,
         base: str | None = None,
-        head: str = "HEAD",
+        head: str | None = None,
+        features: Sequence[str] = (),
+        checkout_head: bool = False,
+        holdout: str | Path | None = None,
+        auto_mutants: bool = False,
+        min_mutation_score: float | None = None,
         timeout_s: int = 600,
     ) -> GateReport:
         argv = [
@@ -643,7 +678,22 @@ class GateRunner:
             "json",
         ]
         if base:
-            argv += ["--base", base, "--head", head]
+            argv += ["--base", base]
+        if head:
+            argv += ["--head", head]
+        for fid in features:
+            if fid:
+                argv += ["--feature", fid]
+        if checkout_head:
+            argv.append("--checkout-head")
+        elif head is None:
+            argv.append("--no-checkout-head")
+        if holdout is not None:
+            argv += ["--holdout", str(Path(holdout).resolve())]
+        if auto_mutants:
+            argv.append("--auto-mutants")
+        if min_mutation_score is not None and min_mutation_score > 0.0:
+            argv += ["--min-mutation-score", str(min_mutation_score)]
         proc = self._run_bp(argv, timeout_s=timeout_s)
         if proc.returncode not in (0, 1):
             raise GateExecutionError(
@@ -659,12 +709,14 @@ class GateRunner:
             )
             for item in (data.get("checks") or ())
         )
+        mut_score = data.get("mutation_score")
         return GateReport(
             root=str(data.get("root") or Path(root).resolve()),
             base=data.get("base"),
             head=data.get("head"),
             features=tuple(str(f) for f in (data.get("features") or ())),
             checks=checks,
+            mutation_score=float(mut_score) if isinstance(mut_score, (int, float)) else None,
         )
 
     def run_frozen(
@@ -746,139 +798,23 @@ class GateRunner:
         root: str | Path,
         *,
         base: str | None = None,
-        head: str = "HEAD",
+        head: str | None = None,
         target_feature: str | None = None,
+        checkout_head: bool | None = None,
+        holdout: str | Path | None = None,
+        auto_mutants: bool = False,
+        min_mutation_score: float | None = None,
     ) -> GateReport:
-        """Run full bp gate plus checks for a target feature not yet accepted on roadmap."""
+        """Delegate candidate verification directly to trusted `bp gate` (fail-closed)."""
         project_root = Path(root).expanduser().resolve()
-        report = self.gate(project_root, base=base, head=head)
-        if not target_feature or target_feature in report.features:
-            return report
-
-        feature_dir = project_root / "specs" / target_feature
-        if not (feature_dir / "behaviors.yaml").is_file() or not (feature_dir / "corpus.jsonl").is_file():
-            return report
-
-        extra_checks: list[GateCheckItem] = []
-        suite_path, runner = self._feature_suite_and_runner(project_root, target_feature)
-        source_val = str(runner.get("source") or "")
-        runner_cfg: dict[str, Any] = {}
-        for key in ("protocol", "serve_args", "port_env", "health_path", "startup_timeout"):
-            if key in runner and runner[key] is not None:
-                runner_cfg[key] = runner[key]
-        interpreter = runner.get("interpreter") if isinstance(runner.get("interpreter"), list) else None
-
-        try:
-            chk = self.check(project_root, feature=target_feature)
-            summary = chk.summary
-            errs = tuple(
-                f"{res.get('trace')} ({res.get('behavior')}): {res.get('class')}"
-                for res in chk.results
-                if res.get("class") == "regression"
-            )
-            detail = (
-                f"{summary.get('clean', 0)} clean, "
-                f"{summary.get('regression', 0)} regression, "
-                f"{summary.get('known deviation', 0)} known deviation"
-            )
-            extra_checks.append(
-                GateCheckItem(
-                    name=f"check:{target_feature}",
-                    ok=chk.ok,
-                    detail=detail,
-                    errors=errs,
-                )
-            )
-        except GateExecutionError as exc:
-            extra_checks.append(
-                GateCheckItem(
-                    name=f"check:{target_feature}",
-                    ok=False,
-                    detail=str(exc),
-                    errors=(str(exc),),
-                )
-            )
-
-        try:
-            rec_ok, rec_out = self.reconcile(project_root, target_feature)
-            rec_errors = tuple(
-                line.strip()
-                for line in rec_out.splitlines()
-                if line.strip() and ("error" in line.lower() or not rec_ok)
-            )[:20]
-            extra_checks.append(
-                GateCheckItem(
-                    name=f"reconcile:{target_feature}",
-                    ok=rec_ok,
-                    detail="ok" if rec_ok else (rec_out.splitlines()[0] if rec_out else "reconcile failed"),
-                    errors=() if rec_ok else rec_errors,
-                )
-            )
-        except GateExecutionError as exc:
-            extra_checks.append(
-                GateCheckItem(
-                    name=f"reconcile:{target_feature}",
-                    ok=False,
-                    detail=str(exc),
-                    errors=(str(exc),),
-                )
-            )
-
-        if suite_path is not None:
-            label = suite_path.name
-            if not suite_path.is_dir():
-                extra_checks.append(
-                    GateCheckItem(
-                        name=f"frozen:{label}",
-                        ok=False,
-                        detail=f"missing frozen suite at {suite_path}",
-                        errors=(f"no frozen suite at {suite_path}",),
-                    )
-                )
-            elif not source_val:
-                extra_checks.append(
-                    GateCheckItem(
-                        name=f"frozen:{label}",
-                        ok=False,
-                        detail="missing runner.yaml source",
-                        errors=(f"{target_feature}: runner.yaml must declare `source`",),
-                    )
-                )
-            else:
-                try:
-                    source_path = Path(source_val)
-                    if not source_path.is_absolute():
-                        source_path = project_root / source_path
-                    fr_ok, fr_out = self.run_frozen(
-                        suite_path,
-                        source_path,
-                        root=project_root / str(runner.get("root") or "."),
-                        interpreter=interpreter,
-                        runner_config=runner_cfg or None,
-                    )
-                    fr_errors = () if fr_ok else tuple(line.strip() for line in fr_out.splitlines() if line.strip())[:20]
-                    extra_checks.append(
-                        GateCheckItem(
-                            name=f"frozen:{label}",
-                            ok=fr_ok,
-                            detail="pass" if fr_ok else "frozen suite failed",
-                            errors=fr_errors,
-                        )
-                    )
-                except GateExecutionError as exc:
-                    extra_checks.append(
-                        GateCheckItem(
-                            name=f"frozen:{label}",
-                            ok=False,
-                            detail=str(exc),
-                            errors=(str(exc),),
-                        )
-                    )
-
-        return GateReport(
-            root=report.root,
-            base=report.base,
-            head=report.head,
-            features=(*report.features, target_feature),
-            checks=(*report.checks, *extra_checks),
+        use_checkout = bool(checkout_head) if checkout_head is not None else bool(head)
+        return self.gate(
+            project_root,
+            base=base,
+            head=head,
+            features=(target_feature,) if target_feature else (),
+            checkout_head=use_checkout,
+            holdout=holdout,
+            auto_mutants=auto_mutants,
+            min_mutation_score=min_mutation_score,
         )

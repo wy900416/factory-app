@@ -51,6 +51,8 @@ def _category_for_check(name: str) -> str:
         return "frozen"
     if name.startswith("holdout:"):
         return "holdout"
+    if name.startswith("mutation:"):
+        return "mutation"
     if name == "spec-check":
         return "spec-check"
     if name == "protect":

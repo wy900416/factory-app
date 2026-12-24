@@ -102,6 +102,41 @@ def _force_chg_proposed(path: Path) -> bool:
     return True
 
 
+def compute_contract_digest(
+    root: str | Path,
+    feature_id: str,
+    change_path: str | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 manifest digest over the contract files."""
+    base = Path(root).resolve()
+    entries: list[tuple[str, str]] = []
+    targets: list[Path] = [
+        base / "specs" / feature_id,
+        base / "specs" / "systems",
+        base / "corpus",
+    ]
+    for directory in targets:
+        if not directory.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+            dirnames.sort()
+            for filename in sorted(filenames):
+                full = Path(dirpath) / filename
+                if full.is_symlink() or not full.is_file():
+                    continue
+                rel = full.relative_to(base).as_posix()
+                entries.append((rel, _sha256_file(full)))
+    if change_path:
+        chg_file = base / change_path
+        if chg_file.is_file() and not chg_file.is_symlink():
+            entries.append((change_path.replace("\\", "/"), _sha256_file(chg_file)))
+    entries.sort()
+    hasher = hashlib.sha256()
+    for rel, digest in entries:
+        hasher.update(f"{rel}:{digest}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
 class WorkspaceManager:
     """Owns worktrees, isolated contract exports, L2 checks, and 3-stage commits."""
 
@@ -220,6 +255,8 @@ class WorkspaceManager:
         *,
         target_feature: str,
         allow_other_features: Sequence[str] = (),
+        allowed_change_path: str | None = None,
+        initial_snapshot: dict[str, str] | None = None,
     ) -> bool:
         if not _is_safe_rel(rel):
             return False
@@ -243,9 +280,17 @@ class WorkspaceManager:
             if rel.startswith(f"specs/{other}/"):
                 return True
         if rel.startswith("corpus/"):
+            # Only allow files under corpus/<target_feature>/ OR brand-new files.
+            # Modifying pre-existing shared corpus files is blocked.
+            if rel.startswith(f"corpus/{target_feature}/"):
+                return True
+            if initial_snapshot is not None and rel in initial_snapshot:
+                return False
             return True
         posix = PurePosixPath(rel)
         if len(posix.parts) == 2 and posix.parts[0] == "changes" and CHG_FILENAME_RE.match(posix.parts[1]):
+            if allowed_change_path is not None:
+                return rel == allowed_change_path.replace("\\", "/")
             return True
         return False
 
@@ -257,6 +302,7 @@ class WorkspaceManager:
         *,
         target_feature: str,
         allow_other_features: Sequence[str] = (),
+        allowed_change_path: str | None = None,
     ) -> ContractSyncResult:
         """Copy only whitelisted contract changes back and force CHG status=proposed."""
         ws = Path(contract_ws).resolve()
@@ -293,6 +339,8 @@ class WorkspaceManager:
                     rel,
                     target_feature=target_feature,
                     allow_other_features=allow_other_features,
+                    allowed_change_path=allowed_change_path,
+                    initial_snapshot=initial_snapshot,
                 ):
                     rejected.append(rel)
                     continue
@@ -364,13 +412,33 @@ class WorkspaceManager:
             if item:
                 violations.add(item)
 
-        # Also check ignored files specifically inside protected dirs that aren't .factory/runs/.
+        ignored_proc = self._git(
+            wt,
+            "ls-files",
+            "--others",
+            "-i",
+            "--exclude-standard",
+            "-z",
+            "--",
+            *self.protected_paths,
+        )
+        for item in ignored_proc.stdout.split("\0"):
+            if item:
+                violations.add(item)
+
+        # Ignore only legacy .factory/runs/ read-only entries if present.
         for rel in sorted(violations):
             if rel.startswith(".factory/runs/"):
                 violations.discard(rel)
 
         ordered = tuple(sorted(violations))
         return ProtectedCheckResult(ok=not ordered, violations=ordered, history_rewritten=False)
+
+    def reset_worktree_hard(self, worktree: str | Path, ref: str) -> None:
+        """Hard-reset worktree to ref and clean untracked/ignored files."""
+        wt = Path(worktree).resolve()
+        self._git(wt, "reset", "--hard", ref)
+        self._git(wt, "clean", "-fdx")
 
     def checkpoint_attempt(self, worktree: str | Path, label: str = "pre-attempt") -> str:
         """Capture current HEAD + dirty state so a violating attempt can be reverted cleanly."""
@@ -386,6 +454,7 @@ class WorkspaceManager:
         """Revert the entire attempt and restore protected paths from contract_commit."""
         wt = Path(worktree).resolve()
         self._git(wt, "reset", "--hard", restore_ref)
+        self._git(wt, "clean", "-fdx", "--", *self.protected_paths)
         self._git(wt, "clean", "-fd")
         # Ensure protected paths match contract_commit if restore_ref somehow differed.
         check = self.check_protected_paths(wt, contract_commit)
@@ -394,7 +463,7 @@ class WorkspaceManager:
                 self._git(wt, "reset", "--hard", contract_commit)
             else:
                 self._git(wt, "checkout", contract_commit, "--", *self.protected_paths)
-                self._git(wt, "clean", "-fd", "--", *self.protected_paths)
+                self._git(wt, "clean", "-fdx", "--", *self.protected_paths)
 
     def check_and_revert_adopt_source(
         self,
@@ -531,8 +600,11 @@ class WorkspaceManager:
             raise WorkspaceError(
                 f"refusing to commit staged protected-path changes: {', '.join(staged_violations)}"
             )
+        diff_check = self._git(wt, "diff", "--cached", "--quiet", check=False)
+        if diff_check.returncode == 0:
+            raise WorkspaceError("candidate has no implementation changes to commit")
         subject = f"feat: implement {feature_id} ({run_id})" if feature_id else f"feat: implement run {run_id}"
-        self._git(wt, "commit", "--allow-empty", "-m", subject)
+        self._git(wt, "commit", "-m", subject)
         return self.current_head(wt)
 
     def update_branch_ref(self, branch: str, commit: str) -> None:

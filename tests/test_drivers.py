@@ -7,7 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from factory.drivers.base import AgentTask, ToolPolicy, filter_env, wrap_with_bwrap
+from factory.drivers.base import AgentTask, SandboxError, ToolPolicy, filter_env, wrap_with_bwrap
 from factory.drivers.copilot_acp import CopilotAcpDriver
 from factory.drivers.copilot_headless import CopilotHeadlessDriver
 from factory.drivers.grok_headless import GrokHeadlessDriver
@@ -66,12 +66,28 @@ class DriverTests(unittest.TestCase):
         )
         self.assertEqual(env, {"PATH": "/usr/bin", "EXTRA": "1"})
         (self.wd / "specs").mkdir()
+        secret_runs = self.tw.tmp / "secret-runs"
+        secret_runs.mkdir()
         wrapped = wrap_with_bwrap(
-            ["echo", "hi"], self.wd, ("specs",), bwrap_binary="/usr/bin/bwrap"
+            ["echo", "hi"],
+            self.wd,
+            ("specs",),
+            masked_paths=(str(secret_runs),),
+            bwrap_binary="/usr/bin/bwrap",
         )
         self.assertEqual(wrapped[0], "/usr/bin/bwrap")
         self.assertIn("--ro-bind", wrapped)
         self.assertIn(str((self.wd / "specs").resolve()), wrapped)
+        self.assertIn("--tmpfs", wrapped)
+        self.assertIn(str(secret_runs.resolve()), wrapped)
+
+        # Fail-closed when bwrap binary is missing.
+        with self.assertRaises(SandboxError):
+            wrap_with_bwrap(
+                ["echo", "hi"],
+                self.wd,
+                bwrap_binary="",
+            )
 
     def test_copilot_and_grok_headless_drivers(self) -> None:
         cp_script = self.tw.tmp / "fake_copilot.py"
