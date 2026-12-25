@@ -137,6 +137,22 @@ def validate_boundary(boundary: dict) -> list[str]:
                             errors.append(
                                 f"{where}: `record_headers` must be a list of non-empty strings"
                             )
+                elif kind == "kafka":
+                    bootstrap_env = face.get("bootstrap_env")
+                    if not isinstance(bootstrap_env, str) or not bootstrap_env.strip():
+                        errors.append(f"{where}: kafka downstream needs non-empty `bootstrap_env`")
+                    elif bootstrap_env in seen_envs:
+                        errors.append(f"{where}: duplicate `bootstrap_env` {bootstrap_env!r}")
+                    else:
+                        seen_envs.add(bootstrap_env)
+                    if "topics" in face:
+                        topics = face["topics"]
+                        if not isinstance(topics, list) or not all(
+                            isinstance(t, str) and t.strip() for t in topics
+                        ):
+                            errors.append(
+                                f"{where}: `topics` must be a list of non-empty strings"
+                            )
 
     outcomes = boundary["outcomes"]
     if not isinstance(outcomes, dict) or not outcomes:

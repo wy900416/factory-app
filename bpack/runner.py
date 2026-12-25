@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from bpack.corpus import Trace
+from bpack.kafka_broker import KafkaReplayContext, kafka_downstream_faces
 from bpack.replay import ReplayContext, http_downstream_faces
 from bpack.state import SeedCache, inside_stores, observe_state, prepare_trace_workspace
 
@@ -141,6 +142,7 @@ def run_cli(
     environment = build_env(env)
     has_inside = bool(inside_stores(boundary))
     has_downstream = bool(http_downstream_faces(boundary))
+    has_kafka_downstream = bool(kafka_downstream_faces(boundary))
     workers = _resolve_max_workers(len(trace_list), max_workers)
     batch_verify = verify_state and not has_inside and workers > 1
 
@@ -149,14 +151,18 @@ def run_cli(
         if not isinstance(argv, list) or not argv:
             raise RunnerError(f"trace {trace.id}: inbound.argv must be a non-empty list")
         replay = ReplayContext(boundary, trace) if has_downstream else None
+        kafka_replay = KafkaReplayContext(boundary, trace) if has_kafka_downstream else None
         check_local_state = verify_state and not batch_verify
         with (
             prepare_trace_workspace(trace, base, boundary, seed_cache=seed_cache) as work_dir,
             (replay if replay is not None else nullcontext({})) as replay_env,
+            (kafka_replay if kafka_replay is not None else nullcontext({})) as kafka_env,
         ):
             trace_env = dict(environment)
             if replay_env:
                 trace_env.update(replay_env)
+            if kafka_env:
+                trace_env.update(kafka_env)
             try:
                 before = state_fingerprint(trace, work_dir) if check_local_state else None
             except OSError as exc:
@@ -198,8 +204,13 @@ def run_cli(
             }
             if has_inside:
                 observation["state"] = observe_state(work_dir, boundary)
-            if replay is not None:
-                observation["downstream"] = replay.recorded_calls()
+            if replay is not None or kafka_replay is not None:
+                downstream_obs = []
+                if replay is not None:
+                    downstream_obs.extend(replay.recorded_calls())
+                if kafka_replay is not None:
+                    downstream_obs.extend(kafka_replay.recorded_messages())
+                observation["downstream"] = downstream_obs
             return observation
 
     actuals: dict[str, dict] = {}
@@ -240,7 +251,20 @@ def run_traces(
     runner_config: dict | None = None,
 ) -> dict[str, dict]:
     from bpack.http_runner import is_http_boundary, run_http
+    from bpack.kafka_runner import is_kafka_boundary, run_kafka
 
+    if is_kafka_boundary(boundary, runner_config):
+        return run_kafka(
+            source,
+            traces,
+            root,
+            boundary=boundary,
+            command_prefix=command_prefix,
+            timeout=timeout,
+            env=env,
+            verify_state=verify_state,
+            runner_config=runner_config,
+        )
     if is_http_boundary(boundary, runner_config):
         return run_http(
             source,

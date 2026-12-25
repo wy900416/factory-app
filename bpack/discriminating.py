@@ -8,6 +8,7 @@ from pathlib import Path
 from bpack.compare import compare
 from bpack.corpus import load_corpus
 from bpack.http_runner import is_http_boundary
+from bpack.kafka_runner import is_kafka_boundary
 from bpack.runner import RunnerError, run_traces
 
 _CLI_STUBS: dict[str, str] = {
@@ -46,6 +47,12 @@ _HTTP_STUBS: dict[str, str] = {
 }
 
 
+_KAFKA_STUBS: dict[str, str] = {
+    "kafka_noop": "import sys\nsys.exit(0)\n",
+    "kafka_crash": "import sys\nsys.stderr.write('error\\n')\nsys.exit(1)\n",
+}
+
+
 def verify_discriminating(
     boundary: dict,
     pack: dict,
@@ -60,7 +67,12 @@ def verify_discriminating(
     for trace in traces:
         by_behavior.setdefault(trace.behavior, []).append(trace)
 
-    stubs = _HTTP_STUBS if is_http_boundary(boundary, runner_config) else _CLI_STUBS
+    if is_kafka_boundary(boundary, runner_config):
+        stubs = _KAFKA_STUBS
+    elif is_http_boundary(boundary, runner_config):
+        stubs = _HTTP_STUBS
+    else:
+        stubs = _CLI_STUBS
     comparators = list(boundary.get("comparators") or [])
     errors: list[str] = []
 

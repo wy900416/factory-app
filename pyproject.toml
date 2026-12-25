@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0"]
 
+[project.optional-dependencies]
+kafka = ["kafka-python-ng>=2.2"]
+
 [project.scripts]
 bp = "bpack.cli:main"
 factory = "factory.cli:main"

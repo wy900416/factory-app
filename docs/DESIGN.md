@@ -94,8 +94,8 @@ stateDiagram-v2
 | `compare.py` | 6 种比较器：`exact`、`normalized`、`invariant`、`membership`、`distributional`、`sequence` |
 | `validate.py` & `corpus.py` | 声明式 `boundary.yaml` / `behaviors.yaml` / `corpus.jsonl` 严格 schema 校验与 trace 选择 |
 | `classify.py` | 4 分类 diff（`regression` / `declared change` / `ambiguity` / `known deviation`）与到期自动失效的已知偏差账本 |
-| `runner.py` & `http_runner.py` | CLI 子进程与 HTTP/1.1 本地服务（临时端口、健康探活、多步请求）黑盒执行器 |
-| `state.py` & `replay.py` | `mode: inside` 隔离文件系统与 SQLite 种子缓存（`SeedCache`）；`mode: outside` 离线本地 HTTP 下游 stub 回放 |
+| `runner.py` & `http_runner.py` & `kafka_runner.py` | CLI 子进程、HTTP/1.1 本地服务（临时端口、健康探活、多步请求）与 Kafka Consumer/Worker（离线本地 Mock Broker、上游预置消息、batch/daemon 消费排空与偏移量观测）黑盒执行器 |
+| `state.py` & `replay.py` & `kafka_broker.py` | `mode: inside` 隔离文件系统与 SQLite 种子缓存（`SeedCache`）；`mode: outside` 离线本地 HTTP 下游 stub 回放与纯标准库 Kafka 二进制协议 Mock Broker（支持上下游及错误码注入） |
 | `reconcile.py` & `discriminating.py` | 接口/结果/行为/存储覆盖对账，以及平凡 stub 反过拟合判别性校验 |
 | `frozen.py` & `protect.py` & `gate.py` | 自包含 SHA-256 冻结套件、防删用例/防放宽比较器审计、单段/严格双模式 `protect`、干净树 `--checkout-head` 与零泄漏 `holdout` 门禁 |
 | `contracts.py` | 轻量特征脚手架、`FR -> BEH -> TR` 追溯矩阵（`bp trace`）、`## Open questions` 提取 |

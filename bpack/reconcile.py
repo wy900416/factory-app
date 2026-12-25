@@ -10,6 +10,7 @@ from pathlib import Path
 
 from bpack.corpus import Trace
 from bpack.http_runner import is_http_boundary
+from bpack.kafka_runner import is_kafka_boundary
 
 COMMAND_ARG_NAMES = {"cmd", "command", "action", "subcommand"}
 _HTTP_DECORATOR_METHODS = frozenset({"get", "post", "put", "patch", "delete", "options", "head"})
@@ -35,13 +36,27 @@ def _normalize_http_op(operation: str) -> str:
     return str(operation).strip()
 
 
+def _normalize_kafka_op(operation: str) -> str:
+    text = str(operation).strip()
+    parts = text.split(maxsplit=1)
+    if len(parts) == 2 and parts[0].lower() in ("consume", "topic", "subscribe"):
+        return parts[1].strip()
+    return text
+
+
 def declared_commands(boundary: dict) -> set[str]:
     commands: set[str] = set()
     for face in (boundary.get("faces") or {}).get("upstream") or []:
-        is_http = isinstance(face, dict) and str(face.get("protocol") or "").lower() == "http"
+        proto = str(face.get("protocol") or "").lower() if isinstance(face, dict) else ""
+        is_http = proto == "http"
+        is_kafka = proto == "kafka"
         for operation in face.get("operations") or []:
             if is_http:
                 normalized = _normalize_http_op(str(operation))
+                if normalized:
+                    commands.add(normalized)
+            elif is_kafka:
+                normalized = _normalize_kafka_op(str(operation))
                 if normalized:
                     commands.add(normalized)
             else:
@@ -237,6 +252,43 @@ def scan_http_routes_file(path: str | Path) -> set[str]:
     return scan_http_routes(Path(path).read_text(encoding="utf-8"))
 
 
+def scan_kafka_topics(source_text: str) -> set[str]:
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError as exc:
+        raise ValueError(f"cannot parse Kafka source: {exc.msg}") from exc
+
+    topics: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            names = _assigned_names(node)
+            if names & {"TOPICS", "KAFKA_TOPICS", "INPUT_TOPICS"} and node.value is not None:
+                topics.update(_string_values(node.value))
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    topics.add(node.value.value)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "subscribe" and node.args:
+                topics.update(_string_values(node.args[0]))
+                if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    topics.add(node.args[0].value)
+    return topics
+
+
+def scan_kafka_topics_file(path: str | Path) -> set[str]:
+    return scan_kafka_topics(Path(path).read_text(encoding="utf-8"))
+
+
+def _trace_kafka_topics(traces: list[Trace]) -> set[str]:
+    observed: set[str] = set()
+    for trace in traces:
+        inbound = trace.inbound if isinstance(trace.inbound, dict) else {}
+        entries = inbound["messages"] if isinstance(inbound.get("messages"), list) else [inbound]
+        for msg in entries:
+            if isinstance(msg, dict) and isinstance(msg.get("topic"), str) and msg["topic"].strip():
+                observed.add(msg["topic"].strip())
+    return observed
+
+
 def _http_op_pattern(operation: str) -> tuple[str, re.Pattern[str]] | None:
     parts = operation.strip().split(maxsplit=1)
     if len(parts) != 2 or not parts[1].startswith("/"):
@@ -311,6 +363,12 @@ def reconcile(
                 for req_method, req_path in seen_requests
             ):
                 result.errors.append(f"declared HTTP operation {operation!r} has no corpus trace")
+
+    if is_kafka_boundary(boundary):
+        seen_topics = _trace_kafka_topics(traces)
+        for topic in sorted(declared):
+            if topic not in seen_topics:
+                result.errors.append(f"declared Kafka topic {topic!r} has no corpus trace")
 
     declared_outcomes = set(boundary.get("outcomes") or {})
     seen_outcomes = {trace.outcome for trace in traces}

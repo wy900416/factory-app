@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from bpack.kafka_broker import KafkaReplayContext, kafka_downstream_faces
 from bpack.replay import ReplayContext, http_downstream_faces
 from bpack.state import SeedCache, inside_stores, observe_state, prepare_trace_workspace
 
@@ -229,6 +230,7 @@ def run_http(
     environment = build_env(env)
     has_inside = bool(inside_stores(boundary))
     has_downstream = bool(http_downstream_faces(boundary))
+    has_kafka_downstream = bool(kafka_downstream_faces(boundary))
     host = "127.0.0.1"
     workers = _resolve_max_workers(len(trace_list), max_workers)
     batch_verify = verify_state and not has_inside and workers > 1
@@ -246,10 +248,12 @@ def run_http(
             requests = [inbound]
 
         replay = ReplayContext(boundary, trace) if has_downstream else None
+        kafka_replay = KafkaReplayContext(boundary, trace) if has_kafka_downstream else None
         check_local_state = verify_state and not batch_verify
         with (
             prepare_trace_workspace(trace, base, boundary, seed_cache=seed_cache) as work_dir,
             (replay if replay is not None else nullcontext({})) as replay_env,
+            (kafka_replay if kafka_replay is not None else nullcontext({})) as kafka_env,
         ):
             try:
                 before = state_fingerprint(trace, work_dir) if check_local_state else None
@@ -266,6 +270,8 @@ def run_http(
             trace_env = dict(environment)
             if replay_env:
                 trace_env.update(replay_env)
+            if kafka_env:
+                trace_env.update(kafka_env)
             trace_env["HOST"] = host
             trace_env[port_env] = str(port)
 
@@ -324,8 +330,13 @@ def run_http(
                 observation["responses"] = responses
             if has_inside:
                 observation["state"] = observe_state(work_dir, boundary)
-            if replay is not None:
-                observation["downstream"] = replay.recorded_calls()
+            if replay is not None or kafka_replay is not None:
+                downstream_obs: list[dict[str, Any]] = []
+                if replay is not None:
+                    downstream_obs.extend(replay.recorded_calls())
+                if kafka_replay is not None:
+                    downstream_obs.extend(kafka_replay.recorded_messages())
+                observation["downstream"] = downstream_obs
             return observation
 
     actuals: dict[str, dict] = {}

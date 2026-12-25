@@ -2,7 +2,7 @@
 
 精简合并版 **Behavior-Pack + Software Factory** 单仓库双包工程：
 
-- **`bpack`（`bp` CLI）**：确定性黑盒行为契约验证器与裁判（6 种比较器、4 分类回归判定、冻结套件哈希保护、CLI/HTTP 双协议、隔离 `fs`/`sqlite` 状态与离线 HTTP 下游回放、简化单段式 `bp protect` 与 fail-closed `bp gate`）。
+- **`bpack`（`bp` CLI）**：确定性黑盒行为契约验证器与裁判（6 种比较器、4 分类回归判定、冻结套件哈希保护、CLI/HTTP/Kafka 三协议、隔离 `fs`/`sqlite` 状态、离线 HTTP 与本地 Kafka Mock Broker 回放、简化单段式 `bp protect` 与 fail-closed `bp gate`）。
 - **`factory`（`factory` CLI）**：精简 5 阶段 Software Factory 编排器（`CONTRACT -> APPROVAL -> IMPLEMENT -> VERIFY -> DELIVER`），隔离调度外部 Coding/Contract Agent，并通过 **`python -I` 独立子进程**调用受信任 `bpack` 执行全部判定（合仓不合进程）。
 
 详细设计文档见 [`docs/DESIGN.md`](docs/DESIGN.md)。
@@ -18,6 +18,9 @@
 
 ```bash
 python3 -m pip install -e .
+# 可选：若被测 Python 服务需要第三方 Kafka 客户端，可安装 [kafka] extra
+# （bpack 自身的本地 Mock Kafka Broker 为纯标准库实现，零额外依赖）
+python3 -m pip install -e ".[kafka]"
 bp --version       # bp 0.3.0
 factory --version  # factory 0.2.0
 ```
@@ -83,8 +86,10 @@ bpack/                 # 精简行为契约验证器 (bp CLI)
   classify.py          # 变更范围、已知偏差账本与 4 分类 diff
   state.py             # mode: inside 隔离状态 (fs + sqlite + SeedCache)
   replay.py            # 离线 localhost HTTP 下游 stub 回放
+  kafka_broker.py      # 离线 localhost Mock Kafka Broker（Kafka 二进制协议）与下游捕获
   runner.py            # CLI 执行器与统一调度
   http_runner.py       # HTTP/1.1 服务执行器（临时端口 + 多步请求）
+  kafka_runner.py      # Kafka Consumer/Worker 执行器（上游预置消息 + drain/commit 观测）
   reconcile.py         # 接口/结果/行为/存储覆盖对账
   discriminating.py    # 平凡 stub 反过拟合判别性校验
   check.py             # bp check 评估与声明式不变量

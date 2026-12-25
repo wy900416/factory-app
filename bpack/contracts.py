@@ -81,9 +81,24 @@ class Contract:
         val = self.runner.get("routes")
         return [str(x) for x in val] if isinstance(val, list) else None
 
+    @property
+    def implementation_topics(self) -> list[str] | None:
+        val = self.runner.get("topics")
+        return [str(x) for x in val] if isinstance(val, list) else None
+
     def runner_config(self) -> dict[str, Any]:
         cfg: dict[str, Any] = {}
-        for key in ("protocol", "serve_args", "port_env", "health_path", "startup_timeout"):
+        for key in (
+            "protocol",
+            "serve_args",
+            "port_env",
+            "health_path",
+            "startup_timeout",
+            "bootstrap_env",
+            "drain_timeout",
+            "settle_ms",
+            "exit_mode",
+        ):
             if key in self.runner and self.runner[key] is not None:
                 cfg[key] = self.runner[key]
         return cfg

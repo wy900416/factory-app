@@ -120,11 +120,12 @@ def _check_downstream(raw: dict, boundary: dict, where: str) -> list[str]:
     if not isinstance(downstream, list):
         return [f"{where}: downstream must be a list"]
     declared_faces = (boundary.get("faces") or {}).get("downstream") or []
-    declared_names = {
-        str(face["name"])
+    declared_kinds = {
+        str(face["name"]): str(face.get("kind") or "")
         for face in declared_faces
         if isinstance(face, dict) and face.get("name")
     }
+    declared_names = set(declared_kinds)
     errors: list[str] = []
     for index, stub in enumerate(downstream):
         item_where = f"{where}: downstream[{index}]"
@@ -138,6 +139,14 @@ def _check_downstream(raw: dict, boundary: dict, where: str) -> list[str]:
             errors.append(
                 f"{item_where}: service {service!r} is not declared in boundary.faces.downstream"
             )
+        if isinstance(service, str) and declared_kinds.get(service) == "kafka":
+            if "topic" in stub and (not isinstance(stub["topic"], str) or not stub["topic"].strip()):
+                errors.append(f"{item_where}: kafka downstream `topic` must be a non-empty string")
+            if "error_code" in stub and (
+                not isinstance(stub["error_code"], int) or isinstance(stub["error_code"], bool)
+            ):
+                errors.append(f"{item_where}: kafka downstream `error_code` must be an integer")
+            continue
         match = stub.get("match")
         if not isinstance(match, dict):
             errors.append(f"{item_where}: `match` must be an object")

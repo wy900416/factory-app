@@ -23,9 +23,10 @@ from bpack.contracts import (
 from bpack.corpus import CorpusError, load_corpus
 from bpack.frozen import SuiteError, load_suite, run_suite
 from bpack.http_runner import is_http_boundary
+from bpack.kafka_runner import is_kafka_boundary
 from bpack.protect import report as protection_report
 from bpack.reconcile import reconcile as run_reconcile
-from bpack.reconcile import scan_cli_commands_file, scan_http_routes_file
+from bpack.reconcile import scan_cli_commands_file, scan_http_routes_file, scan_kafka_topics_file
 from bpack.runner import RunnerError, is_python_runner
 from bpack.validate import ValidationError, load_yaml, validate
 
@@ -310,14 +311,20 @@ def _run_gate_on_root(
                 )
             )
             declared_impl = (
-                contract.implementation_routes
-                if contract.implementation_routes is not None
-                else contract.implementation_commands
+                contract.implementation_topics
+                if contract.implementation_topics is not None
+                else (
+                    contract.implementation_routes
+                    if contract.implementation_routes is not None
+                    else contract.implementation_commands
+                )
             )
             if declared_impl is not None:
                 actual_commands = set(declared_impl)
             elif not is_python_runner(source_path, contract.interpreter):
-                raise ValueError("non-Python runner must declare `commands` (or `routes`) in runner.yaml")
+                raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
+            elif is_kafka_boundary(boundary, runner_cfg):
+                actual_commands = scan_kafka_topics_file(source_path)
             elif is_http_boundary(boundary, runner_cfg):
                 actual_commands = scan_http_routes_file(source_path)
             else:

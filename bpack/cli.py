@@ -28,9 +28,10 @@ from bpack.discriminating import verify_discriminating
 from bpack.frozen import audit_suite_change, generate, load_suite, run_suite, strip_holdout_traces
 from bpack.gate import run_gate
 from bpack.http_runner import is_http_boundary
+from bpack.kafka_runner import is_kafka_boundary
 from bpack.protect import report as protection_report
 from bpack.reconcile import reconcile as run_reconcile
-from bpack.reconcile import scan_cli_commands_file, scan_http_routes_file
+from bpack.reconcile import scan_cli_commands_file, scan_http_routes_file, scan_kafka_topics_file
 from bpack.regen import build_regen_prompt, compare_implementations
 from bpack.runner import is_python_runner
 from bpack.validate import load_yaml, validate
@@ -193,14 +194,20 @@ def cmd_reconcile(args) -> int:
     pack = contract.pack
     traces = load_corpus(contract.corpus_path, boundary=boundary, pack=pack, check_paths=True, root=run_root)
     declared_impl = (
-        contract.implementation_routes
-        if contract.implementation_routes is not None
-        else contract.implementation_commands
+        contract.implementation_topics
+        if contract.implementation_topics is not None
+        else (
+            contract.implementation_routes
+            if contract.implementation_routes is not None
+            else contract.implementation_commands
+        )
     )
     if declared_impl is not None:
         actual_commands = set(declared_impl)
     elif not is_python_runner(source_path, contract.interpreter):
-        raise ValueError("non-Python runner must declare `commands` (or `routes`) in runner.yaml")
+        raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
+    elif is_kafka_boundary(boundary, contract.runner_config()):
+        actual_commands = scan_kafka_topics_file(source_path)
     elif is_http_boundary(boundary, contract.runner_config()):
         actual_commands = scan_http_routes_file(source_path)
     else:
