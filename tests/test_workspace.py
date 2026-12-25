@@ -1,9 +1,8 @@
-"""Unit tests for factory.workspace: export isolation, whitelist sync, L2 rollback, 3-stage commits."""
+"""Unit tests for factory.workspace: export isolation, whitelist sync, L2 rollback, single-stage commits."""
 
 from __future__ import annotations
 
 import unittest
-from pathlib import Path
 
 import yaml
 
@@ -62,49 +61,53 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(synced_doc["status"], "proposed")
 
     def test_l2_detects_and_rolls_back_tracked_untracked_and_history_rewrites(self) -> None:
-        write_sample_contract(self.repo, "001-demo")
-        wt = self.ws.create_worktree(self.tw.tmp / "impl-ws", self.ws.current_head())
+        base_sha = self.ws.current_head()
+        wt = self.ws.create_worktree(self.tw.tmp / "impl-ws", base_sha)
         try:
             write_sample_contract(wt, "001-demo")
-            c1 = self.ws.commit_approval(wt, "changes/CHG-1.yaml", "tony")
-            c2 = self.ws.commit_contract(wt, "001-demo")
-            self.assertTrue(self.ws.check_protected_paths(wt, c2).ok)
+            c1 = self.ws.commit_contract_single_stage(
+                wt, "001-demo", change_rel_path="changes/CHG-1.yaml", owner="tony"
+            )
+            self.assertEqual(git(wt, "rev-parse", f"{c1}^").stdout.strip(), base_sha)
+            chg_doc = yaml.safe_load((wt / "changes" / "CHG-1.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(chg_doc["status"], "accepted")
+            self.assertTrue(self.ws.check_protected_paths(wt, c1).ok)
 
             # Tracked edit to protected path.
             pre = self.ws.checkpoint_attempt(wt)
             spec = wt / "specs" / "001-demo" / "behaviors.yaml"
             original = spec.read_text(encoding="utf-8")
             spec.write_text(original + "# tampered\n", encoding="utf-8")
-            chk = self.ws.check_protected_paths(wt, c2)
+            chk = self.ws.check_protected_paths(wt, c1)
             self.assertFalse(chk.ok)
             self.assertIn("specs/001-demo/behaviors.yaml", chk.violations)
-            self.ws.rollback_violating_attempt(wt, pre, c2)
-            self.assertTrue(self.ws.check_protected_paths(wt, c2).ok)
+            self.ws.rollback_violating_attempt(wt, pre, c1)
+            self.assertTrue(self.ws.check_protected_paths(wt, c1).ok)
             self.assertEqual(spec.read_text(encoding="utf-8"), original)
 
             # Untracked file inside protected dir.
             evil = wt / "tests" / "frozen" / "fake.txt"
             evil.parent.mkdir(parents=True, exist_ok=True)
             evil.write_text("tamper", encoding="utf-8")
-            chk2 = self.ws.check_protected_paths(wt, c2)
+            chk2 = self.ws.check_protected_paths(wt, c1)
             self.assertFalse(chk2.ok)
             self.assertIn("tests/frozen/fake.txt", chk2.violations)
-            self.ws.rollback_violating_attempt(wt, pre, c2)
+            self.ws.rollback_violating_attempt(wt, pre, c1)
             self.assertFalse(evil.exists())
 
-            # History rewrite (reset to Commit 1).
-            git(wt, "reset", "--hard", c1)
-            chk3 = self.ws.check_protected_paths(wt, c2)
+            # History rewrite (reset to base_sha).
+            git(wt, "reset", "--hard", base_sha)
+            chk3 = self.ws.check_protected_paths(wt, c1)
             self.assertFalse(chk3.ok)
             self.assertTrue(chk3.history_rewritten)
-            self.ws.rollback_violating_attempt(wt, pre, c2)
-            self.assertTrue(self.ws.check_protected_paths(wt, c2).ok)
+            self.ws.rollback_violating_attempt(wt, pre, c1)
+            self.assertTrue(self.ws.check_protected_paths(wt, c1).ok)
 
-            # Clean candidate commit chain: c3 -> c2 -> c1.
+            # Clean candidate commit chain: c2 -> c1 -> base.
             (wt / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
-            c3 = self.ws.commit_candidate(wt, "2026-12-23-0001", contract_commit=c2, feature_id="001-demo")
-            self.assertEqual(git(wt, "rev-parse", f"{c3}^").stdout.strip(), c2)
+            c2 = self.ws.commit_candidate(wt, "2026-12-23-0001", contract_commit=c1, feature_id="001-demo")
             self.assertEqual(git(wt, "rev-parse", f"{c2}^").stdout.strip(), c1)
+            self.assertEqual(git(wt, "rev-parse", f"{c1}^").stdout.strip(), base_sha)
         finally:
             self.ws.remove_worktree(wt)
 

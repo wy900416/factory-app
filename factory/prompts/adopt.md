@@ -7,14 +7,14 @@
 ## Factory Constraints
 
 - **Do NOT modify implementation source files.** Any edit outside `specs/`,
-  `corpus/`, `changes/`, `ledger/`, `AGENTS.md`, or `.github/` will be reverted.
-- Write the candidate baseline artifacts for feature `{{FEATURE_ID}}`:
+  `corpus/`, `changes/`, `ledger/`, or `.github/` will be reverted.
+- Write the baseline behavior contract for `{{FEATURE_ID}}`:
   - `specs/systems/<system>.boundary.yaml`
-  - `specs/{{FEATURE_ID}}/spec.md`, `plan.md`, `tasks.md`, `validation.md`
-  - `specs/{{FEATURE_ID}}/behaviors.yaml`, `corpus.jsonl`, `runner.yaml`
+  - `specs/{{FEATURE_ID}}/behaviors.yaml` (linking `requirements: [FR-...]`), `corpus.jsonl`, `runner.yaml`
+  - `specs/{{FEATURE_ID}}/spec.md` (concise notes + `## Open questions` if ambiguous)
 - Create a proposed change scope file `changes/{{CHANGE_ID}}.yaml` listing all
   behaviors in the new baseline, with **`status: proposed`**.
-- Do NOT mark the feature `accepted` and do NOT commit to git.
-- Record any surprising current bugs in `ledger/known-deviations.yaml` rather
-  than baking defects into correctness.
+- Do NOT commit to git.
+- Record confirmed legacy bugs in `ledger/known-deviations.yaml` rather than
+  blessing defects as desired behavior.
 {{FEEDBACK}}

@@ -12,7 +12,7 @@ from typing import Any, Literal, Protocol, Sequence
 
 from factory.config import DEFAULT_ENV_ALLOWLIST
 
-Role = Literal["contract", "coding", "probe", "reviewer"]
+Role = Literal["contract", "coding"]
 
 
 class SandboxError(RuntimeError):

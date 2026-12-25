@@ -1,4 +1,4 @@
-"""Git worktree management, contract isolation, and L2 protected-path enforcement."""
+"""Git worktree management, contract export isolation, L2 enforcement, and single-stage commits."""
 
 from __future__ import annotations
 
@@ -7,31 +7,15 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Sequence
 
 import yaml
 
-CONTRACT_EXPORT_DIRS: tuple[str, ...] = (
-    "specs",
-    "corpus",
-    "changes",
-    "ledger",
-    "tests/frozen",
-)
-CONTRACT_EXPORT_FILES: tuple[str, ...] = (
-    "README.md",
-    "AGENTS.md",
-)
-ADOPT_ALLOWED_PREFIXES: tuple[str, ...] = (
-    "specs/",
-    "corpus/",
-    "changes/",
-    "ledger/",
-    "AGENTS.md",
-    ".github/",
-)
+CONTRACT_EXPORT_DIRS: tuple[str, ...] = ("specs", "corpus", "changes", "ledger", "tests/frozen")
+CONTRACT_EXPORT_FILES: tuple[str, ...] = ("README.md",)
+ADOPT_ALLOWED_PREFIXES: tuple[str, ...] = ("specs/", "corpus/", "changes/", "ledger/", ".github/")
 CHG_FILENAME_RE = re.compile(r"^CHG-[A-Za-z0-9._-]+\.ya?ml$")
 
 
@@ -71,22 +55,17 @@ def _snapshot_tree(root: Path) -> dict[str, str]:
             full = Path(dirpath) / filename
             if full.is_symlink():
                 continue
-            rel = full.relative_to(root).as_posix()
-            snapshot[rel] = _sha256_file(full)
+            snapshot[full.relative_to(root).as_posix()] = _sha256_file(full)
     return snapshot
 
 
 def _is_safe_rel(rel: str) -> bool:
     if not rel or rel.startswith("/"):
         return False
-    posix = PurePosixPath(rel)
-    if ".." in posix.parts:
-        return False
-    return True
+    return ".." not in PurePosixPath(rel).parts
 
 
 def _force_chg_proposed(path: Path) -> bool:
-    """Force changes/CHG-*.yaml status to `proposed`. Returns True if rewritten."""
     text = path.read_text(encoding="utf-8")
     try:
         data = yaml.safe_load(text)
@@ -97,8 +76,7 @@ def _force_chg_proposed(path: Path) -> bool:
     if data.get("status") == "proposed":
         return False
     data["status"] = "proposed"
-    rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    path.write_text(rendered, encoding="utf-8", newline="\n")
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")
     return True
 
 
@@ -107,15 +85,10 @@ def compute_contract_digest(
     feature_id: str,
     change_path: str | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 manifest digest over the contract files."""
+    """Compute deterministic SHA-256 manifest digest over contract files."""
     base = Path(root).resolve()
     entries: list[tuple[str, str]] = []
-    targets: list[Path] = [
-        base / "specs" / feature_id,
-        base / "specs" / "systems",
-        base / "corpus",
-    ]
-    for directory in targets:
+    for directory in (base / "specs" / feature_id, base / "specs" / "systems", base / "corpus"):
         if not directory.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
@@ -124,8 +97,7 @@ def compute_contract_digest(
                 full = Path(dirpath) / filename
                 if full.is_symlink() or not full.is_file():
                     continue
-                rel = full.relative_to(base).as_posix()
-                entries.append((rel, _sha256_file(full)))
+                entries.append((full.relative_to(base).as_posix(), _sha256_file(full)))
     if change_path:
         chg_file = base / change_path
         if chg_file.is_file() and not chg_file.is_symlink():
@@ -138,7 +110,7 @@ def compute_contract_digest(
 
 
 class WorkspaceManager:
-    """Owns worktrees, isolated contract exports, L2 checks, and 3-stage commits."""
+    """Owns worktrees, isolated contract exports, L2 checks, and single-stage commits."""
 
     def __init__(
         self,
@@ -173,30 +145,17 @@ class WorkspaceManager:
     def current_head(self, cwd: Path | None = None) -> str:
         return self._git(cwd or self.repo_root, "rev-parse", "HEAD").stdout.strip()
 
-    def current_branch(self, cwd: Path | None = None) -> str:
-        proc = self._git(cwd or self.repo_root, "symbolic-ref", "--short", "HEAD", check=False)
-        return proc.stdout.strip() if proc.returncode == 0 else ""
-
     def rev_exists(self, ref: str, cwd: Path | None = None) -> bool:
         return self._git(cwd or self.repo_root, "rev-parse", "--verify", ref, check=False).returncode == 0
 
     def ensure_integration_branch(self) -> str:
-        """Ensure integration_branch exists and return its commit SHA."""
         if self.rev_exists(f"refs/heads/{self.integration_branch}"):
-            return self._git(
-                self.repo_root, "rev-parse", f"refs/heads/{self.integration_branch}"
-            ).stdout.strip()
+            return self._git(self.repo_root, "rev-parse", f"refs/heads/{self.integration_branch}").stdout.strip()
         head = self.current_head()
         self._git(self.repo_root, "branch", self.integration_branch, head)
         return head
 
-    def create_worktree(
-        self,
-        dest: str | Path,
-        ref: str,
-        *,
-        branch: str | None = None,
-    ) -> Path:
+    def create_worktree(self, dest: str | Path, ref: str, *, branch: str | None = None) -> Path:
         target = Path(dest).resolve()
         if target.exists():
             self.remove_worktree(target)
@@ -245,8 +204,7 @@ class WorkspaceManager:
 
         snapshot = _snapshot_tree(target)
         if request_text is not None:
-            req_path = target / "REQUEST.md"
-            req_path.write_text(request_text, encoding="utf-8", newline="\n")
+            (target / "REQUEST.md").write_text(request_text, encoding="utf-8", newline="\n")
         return snapshot
 
     def _is_contract_writable(
@@ -254,34 +212,18 @@ class WorkspaceManager:
         rel: str,
         *,
         target_feature: str,
-        allow_other_features: Sequence[str] = (),
         allowed_change_path: str | None = None,
         initial_snapshot: dict[str, str] | None = None,
     ) -> bool:
         if not _is_safe_rel(rel):
             return False
-        if rel.startswith("tests/frozen/") or rel == "tests/frozen":
+        if rel.startswith(("tests/frozen/", "ledger/", ".git/", ".factory/")) or rel in (
+            "tests/frozen", "ledger", ".git", ".factory", "REQUEST.md",
+        ):
             return False
-        if rel.startswith("ledger/") or rel == "ledger":
-            return False
-        if rel.startswith(".git/") or rel == ".git":
-            return False
-        if rel.startswith(".factory/") or rel == ".factory":
-            return False
-        if rel == "REQUEST.md":
-            return False
-        if rel == "specs/roadmap.md":
+        if rel.startswith("specs/systems/") or rel.startswith(f"specs/{target_feature}/"):
             return True
-        if rel.startswith("specs/systems/"):
-            return True
-        if rel.startswith(f"specs/{target_feature}/"):
-            return True
-        for other in allow_other_features:
-            if rel.startswith(f"specs/{other}/"):
-                return True
         if rel.startswith("corpus/"):
-            # Only allow files under corpus/<target_feature>/ OR brand-new files.
-            # Modifying pre-existing shared corpus files is blocked.
             if rel.startswith(f"corpus/{target_feature}/"):
                 return True
             if initial_snapshot is not None and rel in initial_snapshot:
@@ -289,9 +231,7 @@ class WorkspaceManager:
             return True
         posix = PurePosixPath(rel)
         if len(posix.parts) == 2 and posix.parts[0] == "changes" and CHG_FILENAME_RE.match(posix.parts[1]):
-            if allowed_change_path is not None:
-                return rel == allowed_change_path.replace("\\", "/")
-            return True
+            return allowed_change_path is None or rel == allowed_change_path.replace("\\", "/")
         return False
 
     def sync_contract_back(
@@ -301,10 +241,8 @@ class WorkspaceManager:
         initial_snapshot: dict[str, str],
         *,
         target_feature: str,
-        allow_other_features: Sequence[str] = (),
         allowed_change_path: str | None = None,
     ) -> ContractSyncResult:
-        """Copy only whitelisted contract changes back and force CHG status=proposed."""
         ws = Path(contract_ws).resolve()
         dst_root = Path(target_root).resolve()
         synced: list[str] = []
@@ -313,13 +251,11 @@ class WorkspaceManager:
 
         for dirpath, dirnames, filenames in os.walk(ws, followlinks=False):
             dirnames.sort()
-            # Reject symlinked directories explicitly.
             safe_dirs: list[str] = []
             for dname in dirnames:
                 full_dir = Path(dirpath) / dname
-                rel_dir = full_dir.relative_to(ws).as_posix()
                 if full_dir.is_symlink():
-                    rejected.append(rel_dir)
+                    rejected.append(full_dir.relative_to(ws).as_posix())
                 else:
                     safe_dirs.append(dname)
             dirnames[:] = safe_dirs
@@ -332,13 +268,11 @@ class WorkspaceManager:
                 if full_path.is_symlink():
                     rejected.append(rel)
                     continue
-                digest = _sha256_file(full_path)
-                if initial_snapshot.get(rel) == digest:
+                if initial_snapshot.get(rel) == _sha256_file(full_path):
                     continue
                 if not self._is_contract_writable(
                     rel,
                     target_feature=target_feature,
-                    allow_other_features=allow_other_features,
                     allowed_change_path=allowed_change_path,
                     initial_snapshot=initial_snapshot,
                 ):
@@ -353,11 +287,7 @@ class WorkspaceManager:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(full_path, dest)
                 posix = PurePosixPath(rel)
-                if (
-                    len(posix.parts) == 2
-                    and posix.parts[0] == "changes"
-                    and CHG_FILENAME_RE.match(posix.parts[1])
-                ):
+                if len(posix.parts) == 2 and posix.parts[0] == "changes" and CHG_FILENAME_RE.match(posix.parts[1]):
                     if _force_chg_proposed(dest):
                         forced_proposed.append(rel)
                 synced.append(rel)
@@ -368,12 +298,8 @@ class WorkspaceManager:
             forced_proposed=tuple(sorted(forced_proposed)),
         )
 
-    def check_protected_paths(
-        self,
-        worktree: str | Path,
-        base_commit: str,
-    ) -> ProtectedCheckResult:
-        """L2 check: protected paths must be untouched relative to base_commit."""
+    def check_protected_paths(self, worktree: str | Path, base_commit: str) -> ProtectedCheckResult:
+        """L2 check: protected paths must be untouched relative to base_commit (diff + untracked + ignored)."""
         wt = Path(worktree).resolve()
         anc = self._git(wt, "merge-base", "--is-ancestor", base_commit, "HEAD", check=False)
         if anc.returncode != 0:
@@ -382,81 +308,34 @@ class WorkspaceManager:
                 violations=("<HEAD does not descend from contract commit>",),
                 history_rewritten=True,
             )
-        if not self.protected_paths:
-            raise WorkspaceError("protected_paths must not be empty")
 
         violations: set[str] = set()
-        diff_proc = self._git(
-            wt,
-            "diff",
-            "--name-only",
-            "-z",
-            base_commit,
-            "--",
-            *self.protected_paths,
-        )
-        for item in diff_proc.stdout.split("\0"):
-            if item:
-                violations.add(item)
-
-        untracked_proc = self._git(
-            wt,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            *self.protected_paths,
-        )
-        for item in untracked_proc.stdout.split("\0"):
-            if item:
-                violations.add(item)
-
-        ignored_proc = self._git(
-            wt,
-            "ls-files",
-            "--others",
-            "-i",
-            "--exclude-standard",
-            "-z",
-            "--",
-            *self.protected_paths,
-        )
-        for item in ignored_proc.stdout.split("\0"):
-            if item:
-                violations.add(item)
-
-        # Ignore only legacy .factory/runs/ read-only entries if present.
-        for rel in sorted(violations):
-            if rel.startswith(".factory/runs/"):
-                violations.discard(rel)
+        for cmd in (
+            ("diff", "--name-only", "-z", base_commit, "--", *self.protected_paths),
+            ("ls-files", "--others", "--exclude-standard", "-z", "--", *self.protected_paths),
+            ("ls-files", "--others", "-i", "--exclude-standard", "-z", "--", *self.protected_paths),
+        ):
+            proc = self._git(wt, *cmd)
+            for item in proc.stdout.split("\0"):
+                if item and not item.startswith(".factory/runs/"):
+                    violations.add(item)
 
         ordered = tuple(sorted(violations))
         return ProtectedCheckResult(ok=not ordered, violations=ordered, history_rewritten=False)
 
     def reset_worktree_hard(self, worktree: str | Path, ref: str) -> None:
-        """Hard-reset worktree to ref and clean untracked/ignored files."""
         wt = Path(worktree).resolve()
         self._git(wt, "reset", "--hard", ref)
         self._git(wt, "clean", "-fdx")
 
-    def checkpoint_attempt(self, worktree: str | Path, label: str = "pre-attempt") -> str:
-        """Capture current HEAD + dirty state so a violating attempt can be reverted cleanly."""
-        wt = Path(worktree).resolve()
-        return self.current_head(wt)
+    def checkpoint_attempt(self, worktree: str | Path) -> str:
+        return self.current_head(Path(worktree).resolve())
 
-    def rollback_violating_attempt(
-        self,
-        worktree: str | Path,
-        restore_ref: str,
-        contract_commit: str,
-    ) -> None:
-        """Revert the entire attempt and restore protected paths from contract_commit."""
+    def rollback_violating_attempt(self, worktree: str | Path, restore_ref: str, contract_commit: str) -> None:
         wt = Path(worktree).resolve()
         self._git(wt, "reset", "--hard", restore_ref)
         self._git(wt, "clean", "-fdx", "--", *self.protected_paths)
         self._git(wt, "clean", "-fd")
-        # Ensure protected paths match contract_commit if restore_ref somehow differed.
         check = self.check_protected_paths(wt, contract_commit)
         if not check.ok:
             if check.history_rewritten:
@@ -465,12 +344,7 @@ class WorkspaceManager:
                 self._git(wt, "checkout", contract_commit, "--", *self.protected_paths)
                 self._git(wt, "clean", "-fdx", "--", *self.protected_paths)
 
-    def check_and_revert_adopt_source(
-        self,
-        worktree: str | Path,
-        base_commit: str,
-    ) -> list[str]:
-        """In ADOPT mode, ensure discovery agent did not modify implementation code."""
+    def check_and_revert_adopt_source(self, worktree: str | Path, base_commit: str) -> list[str]:
         wt = Path(worktree).resolve()
         changed: set[str] = set()
         for cmd in (
@@ -479,14 +353,9 @@ class WorkspaceManager:
         ):
             proc = self._git(wt, *cmd)
             for item in proc.stdout.split("\0"):
-                if not item:
+                if not item or item.startswith(".factory/runs/"):
                     continue
-                if item.startswith(".factory/runs/"):
-                    continue
-                if any(
-                    item == prefix.rstrip("/") or item.startswith(prefix)
-                    for prefix in ADOPT_ALLOWED_PREFIXES
-                ):
+                if any(item == p.rstrip("/") or item.startswith(p) for p in ADOPT_ALLOWED_PREFIXES):
                     continue
                 changed.add(item)
 
@@ -503,64 +372,40 @@ class WorkspaceManager:
                     shutil.rmtree(path, ignore_errors=True)
         return reverted
 
-    def commit_approval(
-        self,
-        worktree: str | Path,
-        change_rel_path: str,
-        owner: str,
-        *,
-        extra_paths: Sequence[str] = (),
-        author: str | None = None,
-    ) -> str:
-        """Stage 1 of D6: commit accepted CHG (and optional approved ledger edits)."""
-        wt = Path(worktree).resolve()
-        change_file = wt / change_rel_path
-        if not change_file.is_file():
-            raise WorkspaceError(f"missing change file: {change_file}")
-        data = yaml.safe_load(change_file.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise WorkspaceError(f"invalid change file: {change_file}")
-        data["status"] = "accepted"
-        if not data.get("owner"):
-            data["owner"] = owner
-        change_file.write_text(
-            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-            newline="\n",
-        )
-        paths_to_stage = [change_rel_path, *extra_paths]
-        self._git(wt, "add", "--", *paths_to_stage)
-        change_id = str(data.get("change") or change_file.stem)
-        msg = f"chore: accept {change_id} change scope for {data.get('pack', '')}"
-        commit_args = ["commit", "--allow-empty", "-m", msg]
-        if author:
-            commit_args += ["--author", author]
-        self._git(wt, *commit_args)
-        return self.current_head(wt)
-
-    def commit_contract(
+    def commit_contract_single_stage(
         self,
         worktree: str | Path,
         feature_id: str,
         *,
-        paths: Sequence[str] | None = None,
-        message: str | None = None,
+        change_rel_path: str | None,
+        owner: str,
+        include_ledger: bool = False,
     ) -> str:
-        """Stage 2 of D6: commit specs, corpus, and frozen suite on top of Commit 1."""
+        """Single-stage contract commit: accept CHG + commit specs, corpus, and frozen suite together."""
         wt = Path(worktree).resolve()
-        if paths:
-            self._git(wt, "add", "-A", "--", *paths)
-        else:
-            candidates = [
-                p
-                for p in ("specs", "corpus", "tests/frozen", "AGENTS.md", ".github")
-                if (wt / p).exists()
-            ]
-            if not candidates:
-                raise WorkspaceError(f"no contract paths found in {wt}")
-            self._git(wt, "add", "-A", "--", *candidates)
-        msg = message or f"feat(contract): land contract and frozen suite for {feature_id}"
-        self._git(wt, "commit", "--allow-empty", "-m", msg)
+        if change_rel_path:
+            change_file = wt / change_rel_path
+            if not change_file.is_file():
+                raise WorkspaceError(f"missing change file: {change_file}")
+            data = yaml.safe_load(change_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise WorkspaceError(f"invalid change file: {change_file}")
+            data["status"] = "accepted"
+            if not data.get("owner"):
+                data["owner"] = owner
+            change_file.write_text(
+                yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        candidates = [p for p in ("changes", "specs", "corpus", "tests/frozen") if (wt / p).exists()]
+        if include_ledger and (wt / "ledger").exists():
+            candidates.append("ledger")
+        if not candidates:
+            raise WorkspaceError(f"no contract paths found in {wt}")
+        self._git(wt, "add", "-A", "--", *candidates)
+        self._git(wt, "commit", "--allow-empty", "-m", f"feat(contract): accept and freeze {feature_id}")
         return self.current_head(wt)
 
     def commit_candidate(
@@ -571,44 +416,31 @@ class WorkspaceManager:
         contract_commit: str,
         feature_id: str | None = None,
     ) -> str:
-        """Stage 3 of D6: squash implementation into one clean commit on top of contract_commit."""
+        """Squash implementation into one clean commit on top of contract_commit."""
         wt = Path(worktree).resolve()
         check = self.check_protected_paths(wt, contract_commit)
         if not check.ok:
             raise WorkspaceError(
                 f"refusing to commit candidate with protected-path violations: {', '.join(check.violations)}"
             )
-        # Collapse any commits made by the coding agent down to contract_commit.
         if self.current_head(wt) != contract_commit:
             self._git(wt, "reset", "--soft", contract_commit)
         self._git(wt, "add", "-A")
-        # Re-verify staged diff doesn't touch protected paths.
         staged_proc = self._git(
-            wt,
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            contract_commit,
-            "--",
-            *self.protected_paths,
+            wt, "diff", "--cached", "--name-only", "-z", contract_commit, "--", *self.protected_paths,
         )
         staged_violations = [
             item for item in staged_proc.stdout.split("\0") if item and not item.startswith(".factory/runs/")
         ]
         if staged_violations:
-            raise WorkspaceError(
-                f"refusing to commit staged protected-path changes: {', '.join(staged_violations)}"
-            )
-        diff_check = self._git(wt, "diff", "--cached", "--quiet", check=False)
-        if diff_check.returncode == 0:
+            raise WorkspaceError(f"refusing to commit staged protected-path changes: {', '.join(staged_violations)}")
+        if self._git(wt, "diff", "--cached", "--quiet", check=False).returncode == 0:
             raise WorkspaceError("candidate has no implementation changes to commit")
         subject = f"feat: implement {feature_id} ({run_id})" if feature_id else f"feat: implement run {run_id}"
         self._git(wt, "commit", "-m", subject)
         return self.current_head(wt)
 
     def update_branch_ref(self, branch: str, commit: str) -> None:
-        """Move or create a local branch ref at commit."""
         self._git(self.repo_root, "branch", "-f", branch, commit)
 
     def deliver_candidate(
@@ -621,7 +453,6 @@ class WorkspaceManager:
         title: str,
         body: str,
     ) -> str:
-        """Deliver candidate commit via local-commit, branch, or GitHub PR."""
         wt = Path(worktree).resolve()
         if mode == "local-commit":
             return candidate_commit
@@ -633,17 +464,11 @@ class WorkspaceManager:
             self._git(wt, "push", "-u", "origin", branch_name)
             pr_proc = subprocess.run(
                 [
-                    "gh",
-                    "pr",
-                    "create",
-                    "--base",
-                    self.integration_branch,
-                    "--head",
-                    branch_name,
-                    "--title",
-                    title,
-                    "--body",
-                    body,
+                    "gh", "pr", "create",
+                    "--base", self.integration_branch,
+                    "--head", branch_name,
+                    "--title", title,
+                    "--body", body,
                 ],
                 cwd=str(wt),
                 capture_output=True,

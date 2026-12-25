@@ -1,27 +1,26 @@
-"""Trusted behavior-pack (`bp`) gate runner.
+"""Subprocess-isolated `bpack` gate runner.
 
-Security invariant: factory-app NEVER imports `cli`, `engine`, or `sdd`
-in-process, and always executes `bp` with `cwd=bp_home` and
-`PYTHONPATH=bp_home`. That prevents a hostile target repository from shadowing
-`cli/bp.py` via `sys.path[0]`.
+Security invariant (merged repo != merged process):
+`factory` NEVER imports `bpack` in-process for verification. Every invocation
+runs in a fresh Python `-I` (isolated mode) subprocess pinned to the trusted
+`bpack` installation root (`cwd=bp_home`) with a minimal environment allowlist.
+Target repositories can NEVER shadow `bpack` via `sys.path[0]`, `PYTHONPATH`,
+or malicious `bpack/`/`cli/` files inside the candidate tree.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-import yaml
-
 
 class GateError(RuntimeError):
-    """Base error for trusted bp invocations."""
+    """Base error for trusted bpack invocations."""
 
 
 class GateConfigError(GateError):
@@ -29,7 +28,7 @@ class GateConfigError(GateError):
 
 
 class GateExecutionError(GateError):
-    """Unusable bp execution (exit code 2, timeout, or invalid JSON)."""
+    """Unusable bpack execution (exit code 2, timeout, or invalid JSON)."""
 
 
 @dataclass(frozen=True)
@@ -73,7 +72,6 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheckItem, ...] = field(default_factory=tuple)
-    mutation_score: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -85,7 +83,7 @@ class GateReport:
 
     def to_dict(self) -> dict[str, Any]:
         passed = sum(1 for check in self.checks if check.ok)
-        data: dict[str, Any] = {
+        return {
             "root": self.root,
             "base": self.base,
             "head": self.head,
@@ -99,13 +97,10 @@ class GateReport:
             },
             "checks": [check.to_dict() for check in self.checks],
         }
-        if self.mutation_score is not None:
-            data["mutation_score"] = self.mutation_score
-        return data
 
 
 @dataclass(frozen=True)
-class SpecCheckReport:
+class ContractCheckReport:
     ok: bool
     errors: int
     warnings: int
@@ -139,40 +134,45 @@ class ProtectReport:
     ok: bool
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
-    requires_review: tuple[dict[str, Any], ...]
     raw: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
         return self.raw
 
 
-@dataclass(frozen=True)
-class DiffReport:
-    ok: bool
-    divergences: tuple[dict[str, Any], ...]
-    divergent_behaviors: tuple[str, ...]
-    ambiguity_rate: float
-    raw: dict[str, Any]
-
-    def to_dict(self) -> dict[str, Any]:
-        return self.raw
+def default_bp_home() -> Path:
+    """Resolve the trusted directory containing the installed `bpack` package."""
+    # Prefer the sibling package root of this trusted installation.
+    candidate = Path(__file__).resolve().parent.parent
+    if (candidate / "bpack" / "cli.py").is_file():
+        return candidate
+    raise GateConfigError(f"cannot locate trusted bpack package under {candidate}")
 
 
-CREATED_FEATURE_RE = re.compile(r"created\s+.*?[/\\](\d{3}-[A-Za-z0-9_-]+)\s*$", re.M)
+_ISOLATED_BOOTSTRAP = (
+    "import sys; "
+    "sys.path.insert(0, sys.argv[1]); "
+    "from bpack.cli import main; "
+    "raise SystemExit(main(sys.argv[2:]))"
+)
 
 
 class GateRunner:
-    """Executes behavior-pack CLI commands from an external trusted checkout."""
+    """Executes `bpack` CLI commands inside an isolated Python `-I` subprocess."""
 
     def __init__(
         self,
-        bp_home: str | Path,
+        bp_home: str | Path | None = None,
         *,
         bp_commit: str | None = None,
         bp_pin_strict: bool = False,
         python_executable: str | None = None,
     ) -> None:
-        self.bp_home = Path(bp_home).expanduser().resolve()
+        self.bp_home = (
+            Path(bp_home).expanduser().resolve()
+            if bp_home is not None
+            else default_bp_home()
+        )
         self.bp_commit = bp_commit
         self.bp_pin_strict = bp_pin_strict
         self.python_executable = python_executable or sys.executable
@@ -180,36 +180,25 @@ class GateRunner:
     def _trusted_env(self) -> dict[str, str]:
         env: dict[str, str] = {}
         for key in (
-            "PATH",
-            "HOME",
-            "USER",
-            "LOGNAME",
-            "LANG",
-            "LC_ALL",
-            "LC_CTYPE",
-            "TMPDIR",
-            "TMP",
-            "TEMP",
-            "SystemRoot",
+            "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+            "TMPDIR", "TMP", "TEMP", "SystemRoot",
         ):
             if key in os.environ:
                 env[key] = os.environ[key]
-        env["PYTHONPATH"] = str(self.bp_home)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
 
-    def _run_module(
-        self,
-        module: str,
-        argv: Sequence[str],
-        *,
-        timeout_s: int = 300,
-    ) -> subprocess.CompletedProcess[str]:
-        if not (self.bp_home / "cli" / "bp.py").is_file():
-            raise GateConfigError(
-                f"invalid bp_home {self.bp_home}: missing cli/bp.py"
-            )
-        cmd = [self.python_executable, "-m", module, *argv]
+    def _run_bp(self, argv: Sequence[str], *, timeout_s: int = 300) -> subprocess.CompletedProcess[str]:
+        if not (self.bp_home / "bpack" / "cli.py").is_file():
+            raise GateConfigError(f"invalid bp_home {self.bp_home}: missing bpack/cli.py")
+        cmd = [
+            self.python_executable,
+            "-I",
+            "-c",
+            _ISOLATED_BOOTSTRAP,
+            str(self.bp_home),
+            *argv,
+        ]
         try:
             return subprocess.run(
                 cmd,
@@ -223,19 +212,9 @@ class GateRunner:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise GateExecutionError(
-                f"bp command timed out after {timeout_s}s: {' '.join(cmd)}"
-            ) from exc
+            raise GateExecutionError(f"bp timed out after {timeout_s}s: {' '.join(argv)}") from exc
         except OSError as exc:
             raise GateExecutionError(f"failed to invoke bp: {exc}") from exc
-
-    def _run_bp(
-        self,
-        argv: Sequence[str],
-        *,
-        timeout_s: int = 300,
-    ) -> subprocess.CompletedProcess[str]:
-        return self._run_module("cli", argv, timeout_s=timeout_s)
 
     def _parse_json(self, proc: subprocess.CompletedProcess[str], label: str) -> dict[str, Any]:
         stdout = (proc.stdout or "").strip()
@@ -245,9 +224,7 @@ class GateRunner:
         try:
             data = json.loads(stdout)
         except json.JSONDecodeError as exc:
-            raise GateExecutionError(
-                f"{label} returned invalid JSON ({exc}): {stdout[:400]}"
-            ) from exc
+            raise GateExecutionError(f"{label} returned invalid JSON ({exc}): {stdout[:400]}") from exc
         if not isinstance(data, dict):
             raise GateExecutionError(f"{label} returned non-object JSON")
         return data
@@ -264,13 +241,11 @@ class GateRunner:
         )
 
     def verify(self) -> BpInfo:
-        """Verify bp_home layout, version, and optional commit pin."""
-        if not (self.bp_home / "cli" / "bp.py").is_file():
-            raise GateConfigError(f"invalid bp_home {self.bp_home}: missing cli/bp.py")
+        if not (self.bp_home / "bpack" / "cli.py").is_file():
+            raise GateConfigError(f"invalid bp_home {self.bp_home}: missing bpack/cli.py")
         proc = self._run_bp(["--version"], timeout_s=30)
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()
-            raise GateConfigError(f"bp --version failed ({proc.returncode}): {detail}")
+            raise GateConfigError(f"bp --version failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         version = (proc.stdout or proc.stderr).strip()
 
         head_commit: str | None = None
@@ -281,26 +256,18 @@ class GateRunner:
         warning: str | None = None
         if self.bp_commit:
             if head_commit is None:
-                raise GateConfigError(
-                    f"bp_home {self.bp_home} is not a git repo; cannot verify bp_commit={self.bp_commit}"
-                )
-            if head_commit.startswith(self.bp_commit) or self.bp_commit.startswith(head_commit):
-                pass
-            else:
+                raise GateConfigError(f"bp_home {self.bp_home} is not a git repo; cannot verify bp_commit={self.bp_commit}")
+            if not (head_commit.startswith(self.bp_commit) or self.bp_commit.startswith(head_commit)):
                 anc = self._git_bp("merge-base", "--is-ancestor", self.bp_commit, head_commit)
                 if anc.returncode != 0:
                     raise GateConfigError(
-                        f"bp_home commit {head_commit[:12]} does not match or descend from "
-                        f"pinned bp_commit {self.bp_commit}"
+                        f"bp_home commit {head_commit[:12]} does not match or descend from pinned {self.bp_commit}"
                     )
                 if self.bp_pin_strict:
                     raise GateConfigError(
-                        f"bp_home commit {head_commit[:12]} does not exactly match "
-                        f"strictly pinned bp_commit {self.bp_commit}"
+                        f"bp_home commit {head_commit[:12]} does not strictly match pinned {self.bp_commit}"
                     )
-                warning = (
-                    f"bp_home is at {head_commit[:12]}, newer than pinned bp_commit {self.bp_commit}"
-                )
+                warning = f"bp_home is at {head_commit[:12]}, newer than pinned bp_commit {self.bp_commit}"
 
         return BpInfo(
             bp_home=str(self.bp_home),
@@ -310,166 +277,56 @@ class GateRunner:
             warning=warning,
         )
 
-    def adopt(
-        self,
-        root: str | Path,
-        owner: str,
-        *,
-        dry_run: bool = False,
-        force: bool = False,
-    ) -> dict[str, Any]:
-        argv = ["adopt", "--root", str(Path(root).resolve()), "--owner", owner, "--json"]
-        if dry_run:
-            argv.append("--dry-run")
-        if force:
-            argv.append("--force")
-        proc = self._run_bp(argv)
+    def init_workspace(self, root: str | Path, owner: str) -> dict[str, Any]:
+        proc = self._run_bp(["init", "--root", str(Path(root).resolve()), "--owner", owner, "--json"])
         if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp adopt failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        return self._parse_json(proc, "bp adopt")
+            raise GateExecutionError(f"bp init failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        return self._parse_json(proc, "bp init")
 
-    def spec_new(
-        self,
-        root: str | Path,
-        title: str,
-        owner: str,
-        *,
-        slug: str | None = None,
-        phase: int = 1,
-    ) -> str:
-        argv = [
-            "spec",
-            "new",
-            title,
-            "--owner",
-            owner,
-            "--phase",
-            str(phase),
-            "--root",
-            str(Path(root).resolve()),
-        ]
+    def new_feature(self, root: str | Path, title: str, owner: str, *, slug: str | None = None) -> str:
+        argv = ["new", title, "--root", str(Path(root).resolve()), "--owner", owner, "--json"]
         if slug:
             argv += ["--slug", slug]
         proc = self._run_bp(argv)
         if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp spec new failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        match = CREATED_FEATURE_RE.search(proc.stdout or "")
-        if match:
-            return match.group(1)
-        # Fallback: inspect stdout lines for directory name.
-        for line in (proc.stdout or "").splitlines():
-            if line.startswith("created "):
-                return Path(line.split(" ", 1)[1].strip()).name
-        raise GateExecutionError(
-            f"bp spec new succeeded but could not parse feature id from: {proc.stdout!r}"
-        )
+            raise GateExecutionError(f"bp new failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        data = self._parse_json(proc, "bp new")
+        feature = str(data.get("feature") or "").strip()
+        if not feature:
+            raise GateExecutionError(f"bp new returned empty feature id: {data}")
+        return feature
 
-    def spec_status(
-        self,
-        root: str | Path,
-        feature: str,
-        status: str,
-        *,
-        force: bool = False,
-    ) -> None:
-        argv = [
-            "spec",
-            "status",
-            feature,
-            status,
-            "--root",
-            str(Path(root).resolve()),
-        ]
-        if force:
-            argv.append("--force")
-        proc = self._run_bp(argv)
-        if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp spec status failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-
-    def spec_check(
-        self,
-        root: str | Path,
-        features: Sequence[str] = (),
-        *,
-        strict: bool = False,
-    ) -> SpecCheckReport:
-        argv = ["spec", "check", *features, "--root", str(Path(root).resolve()), "--json"]
-        if strict:
-            argv.append("--strict")
+    def check_contract(self, root: str | Path, features: Sequence[str] = ()) -> ContractCheckReport:
+        argv = ["check-contract", *features, "--root", str(Path(root).resolve()), "--json"]
         proc = self._run_bp(argv)
         if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp spec check failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        data = self._parse_json(proc, "bp spec check")
+            raise GateExecutionError(f"bp check-contract failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        data = self._parse_json(proc, "bp check-contract")
         summary = data.get("summary") or {}
         errors = int(summary.get("errors") or 0)
         warnings = int(summary.get("warnings") or 0)
-        oqs_raw = data.get("open_questions") or []
-        open_questions = tuple(
-            item for item in oqs_raw if isinstance(item, dict)
-        )
-        ok = proc.returncode == 0 and errors == 0 and (not strict or (warnings == 0 and not open_questions))
-        return SpecCheckReport(
-            ok=ok,
+        oqs = tuple(item for item in (data.get("open_questions") or []) if isinstance(item, dict))
+        return ContractCheckReport(
+            ok=proc.returncode == 0 and errors == 0,
             errors=errors,
             warnings=warnings,
             raw=data,
-            open_questions=open_questions,
+            open_questions=oqs,
         )
 
-    def spec_prompt(
-        self,
-        root: str | Path,
-        stage: str,
-        feature: str,
-        *,
-        full: bool = True,
-    ) -> str:
-        argv = [
-            "spec",
-            "prompt",
-            stage,
-            feature,
-            "--root",
-            str(Path(root).resolve()),
-        ]
-        if full:
-            argv.append("--full")
-        proc = self._run_bp(argv)
+    def contract_prompt(self, root: str | Path, feature: str) -> str:
+        proc = self._run_bp(["prompt", feature, "--root", str(Path(root).resolve())])
         if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp spec prompt failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
+            raise GateExecutionError(f"bp prompt failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return proc.stdout
 
-    def discover(
-        self,
-        root: str | Path,
-        feature: str,
-        *,
-        source: str | None = None,
-    ) -> str:
-        argv = [
-            "discover",
-            "--root",
-            str(Path(root).resolve()),
-            "--feature",
-            feature,
-        ]
+    def discover(self, root: str | Path, feature: str, *, source: str | None = None) -> str:
+        argv = ["discover", "--root", str(Path(root).resolve()), "--feature", feature]
         if source:
             argv += ["--source", source]
         proc = self._run_bp(argv)
         if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp discover failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
+            raise GateExecutionError(f"bp discover failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return proc.stdout
 
     def freeze(
@@ -493,167 +350,36 @@ class GateRunner:
             argv.append("--verify-discriminating")
         proc = self._run_bp(argv)
         if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp freeze failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
+            raise GateExecutionError(f"bp freeze failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return (proc.stdout or "").strip()
 
-    def check(
-        self,
-        root: str | Path,
-        *,
-        feature: str | None = None,
-        boundary: str | Path | None = None,
-        pack: str | Path | None = None,
-        corpus: str | Path | None = None,
-        source: str | Path | None = None,
-        change: str | Path | None = None,
-        allow_proposed: bool = False,
-        runner_config: dict[str, Any] | None = None,
-        timeout_s: int = 300,
-    ) -> CheckReport:
-        argv = ["check", "--root", str(Path(root).resolve()), "--format", "json"]
-        if feature:
-            argv += ["--feature", feature]
-        if boundary:
-            argv += ["--boundary", str(Path(boundary).resolve())]
-        if pack:
-            argv += ["--pack", str(Path(pack).resolve())]
-        if corpus:
-            argv += ["--corpus", str(Path(corpus).resolve())]
-        if source:
-            argv += ["--source", str(source)]
-        if change:
-            argv += ["--change", str(Path(change).resolve())]
-        if allow_proposed:
-            argv.append("--allow-proposed")
-        if runner_config:
-            argv += ["--runner-config-json", json.dumps(runner_config)]
+    def check(self, root: str | Path, *, feature: str, timeout_s: int = 300) -> CheckReport:
+        argv = ["check", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
         proc = self._run_bp(argv, timeout_s=timeout_s)
         if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp check failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        data = self._parse_json(proc, "bp check")
-        return CheckReport(ok=proc.returncode == 0, exit_code=proc.returncode, raw=data)
-
-    def reconcile(
-        self,
-        root: str | Path,
-        feature: str,
-        *,
-        source: str | Path | None = None,
-        timeout_s: int = 120,
-    ) -> tuple[bool, str]:
-        argv = ["reconcile", "--root", str(Path(root).resolve()), "--feature", feature]
-        if source:
-            argv += ["--source", str(source)]
-        proc = self._run_bp(argv, timeout_s=timeout_s)
-        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        if proc.returncode not in (0, 1):
-            raise GateExecutionError(f"bp reconcile failed ({proc.returncode}): {output}")
-        return proc.returncode == 0, output
-
-    def regen(
-        self,
-        root: str | Path,
-        *,
-        feature: str | None = None,
-        boundary: str | Path | None = None,
-        pack: str | Path | None = None,
-        corpus: str | Path | None = None,
-    ) -> str:
-        argv = ["regen", "--root", str(Path(root).resolve())]
-        if feature:
-            argv += ["--feature", feature]
-        if boundary:
-            argv += ["--boundary", str(Path(boundary).resolve())]
-        if pack:
-            argv += ["--pack", str(Path(pack).resolve())]
-        if corpus:
-            argv += ["--corpus", str(Path(corpus).resolve())]
-        proc = self._run_bp(argv)
-        if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp regen failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        return proc.stdout
-
-    def diff(
-        self,
-        root: str | Path,
-        *,
-        impls: dict[str, Path],
-        suite: str | Path | None = None,
-        feature: str | None = None,
-        interpreter: Sequence[str] | None = None,
-        runner_config: dict[str, Any] | None = None,
-        timeout_s: int = 300,
-    ) -> DiffReport:
-        argv = ["diff", "--root", str(Path(root).resolve()), "--format", "json"]
-        if suite:
-            argv += ["--suite", str(Path(suite).resolve())]
-        elif feature:
-            argv += ["--feature", feature]
-        for name, path in impls.items():
-            argv += ["--impl", f"{name}={Path(path).resolve()}"]
-        if interpreter is not None:
-            argv += ["--interpreter-json", json.dumps(list(interpreter))]
-        if runner_config:
-            argv += ["--runner-config-json", json.dumps(runner_config)]
-        proc = self._run_bp(argv, timeout_s=timeout_s)
-        if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp diff failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        data = self._parse_json(proc, "bp diff")
-        divergences = tuple(data.get("divergences") or ())
-        divergent_behaviors = tuple(data.get("divergent_behaviors") or ())
-        rate = float(data.get("ambiguity_rate") or 0.0)
-        return DiffReport(
-            ok=proc.returncode == 0 and not divergences,
-            divergences=divergences,
-            divergent_behaviors=divergent_behaviors,
-            ambiguity_rate=rate,
-            raw=data,
-        )
+            raise GateExecutionError(f"bp check failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        return CheckReport(ok=proc.returncode == 0, exit_code=proc.returncode, raw=self._parse_json(proc, "bp check"))
 
     def protect(
         self,
         root: str | Path,
-        base: str | None = None,
-        head: str = "HEAD",
         *,
-        pre_approval: str | None = None,
-        approval: str | None = None,
+        base: str,
+        head: str = "HEAD",
+        allow_inline_chg: bool = False,
         timeout_s: int = 120,
     ) -> ProtectReport:
-        argv = [
-            "protect",
-            "--root",
-            str(Path(root).resolve()),
-            "--format",
-            "json",
-        ]
-        if pre_approval:
-            argv += ["--pre-approval", pre_approval]
-        if approval:
-            argv += ["--approval", approval]
-        if base:
-            argv += ["--base", base]
-        if head:
-            argv += ["--head", head]
+        argv = ["protect", "--root", str(Path(root).resolve()), "--base", base, "--head", head, "--format", "json"]
+        if allow_inline_chg:
+            argv.append("--allow-inline-chg")
         proc = self._run_bp(argv, timeout_s=timeout_s)
         if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp protect failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
+            raise GateExecutionError(f"bp protect failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         data = self._parse_json(proc, "bp protect")
         return ProtectReport(
             ok=bool(data.get("ok", proc.returncode == 0)),
-            errors=tuple(str(item) for item in (data.get("errors") or ())),
-            warnings=tuple(str(item) for item in (data.get("warnings") or ())),
-            requires_review=tuple(data.get("requires_review") or ()),
+            errors=tuple(str(i) for i in (data.get("errors") or ())),
+            warnings=tuple(str(i) for i in (data.get("warnings") or ())),
             raw=data,
         )
 
@@ -663,24 +389,19 @@ class GateRunner:
         *,
         base: str | None = None,
         head: str | None = None,
+        allow_inline_chg: bool = False,
         features: Sequence[str] = (),
         checkout_head: bool = False,
         holdout: str | Path | None = None,
-        auto_mutants: bool = False,
-        min_mutation_score: float | None = None,
         timeout_s: int = 600,
     ) -> GateReport:
-        argv = [
-            "gate",
-            "--root",
-            str(Path(root).resolve()),
-            "--format",
-            "json",
-        ]
+        argv = ["gate", "--root", str(Path(root).resolve()), "--format", "json"]
         if base:
             argv += ["--base", base]
         if head:
             argv += ["--head", head]
+        if allow_inline_chg:
+            argv.append("--allow-inline-chg")
         for fid in features:
             if fid:
                 argv += ["--feature", fid]
@@ -690,15 +411,9 @@ class GateRunner:
             argv.append("--no-checkout-head")
         if holdout is not None:
             argv += ["--holdout", str(Path(holdout).resolve())]
-        if auto_mutants:
-            argv.append("--auto-mutants")
-        if min_mutation_score is not None and min_mutation_score > 0.0:
-            argv += ["--min-mutation-score", str(min_mutation_score)]
         proc = self._run_bp(argv, timeout_s=timeout_s)
         if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp gate failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
+            raise GateExecutionError(f"bp gate failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         data = self._parse_json(proc, "bp gate")
         checks = tuple(
             GateCheckItem(
@@ -709,112 +424,10 @@ class GateRunner:
             )
             for item in (data.get("checks") or ())
         )
-        mut_score = data.get("mutation_score")
         return GateReport(
             root=str(data.get("root") or Path(root).resolve()),
             base=data.get("base"),
             head=data.get("head"),
             features=tuple(str(f) for f in (data.get("features") or ())),
             checks=checks,
-            mutation_score=float(mut_score) if isinstance(mut_score, (int, float)) else None,
-        )
-
-    def run_frozen(
-        self,
-        suite_path: str | Path,
-        source_path: str | Path,
-        *,
-        root: str | Path | None = None,
-        interpreter: Sequence[str] | None = None,
-        runner_config: dict[str, Any] | None = None,
-        timeout_s: int = 300,
-    ) -> tuple[bool, str]:
-        argv = [
-            "run",
-            str(Path(suite_path).resolve()),
-            "--source",
-            str(Path(source_path).resolve()),
-        ]
-        if root is not None:
-            argv += ["--root", str(Path(root).resolve())]
-        if interpreter is not None:
-            argv += ["--interpreter-json", json.dumps(list(interpreter))]
-        if runner_config:
-            argv += ["--runner-config-json", json.dumps(runner_config)]
-        proc = self._run_module("engine.frozen", argv, timeout_s=timeout_s)
-        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        if proc.returncode not in (0, 1):
-            raise GateExecutionError(f"engine.frozen run failed ({proc.returncode}): {output}")
-        return proc.returncode == 0, output
-
-    def metrics(
-        self,
-        root: str | Path,
-        *,
-        feature: str | None = None,
-        suite: str | Path | None = None,
-        source: str | Path | None = None,
-        mutants: str | Path | None = None,
-        runs: int = 0,
-        timeout_s: int = 300,
-    ) -> dict[str, Any]:
-        argv = ["metrics", "--root", str(Path(root).resolve()), "--format", "json"]
-        if suite:
-            argv += ["--suite", str(Path(suite).resolve())]
-        elif feature:
-            argv += ["--feature", feature]
-        if source:
-            argv += ["--source", str(source)]
-        if mutants:
-            argv += ["--mutants", str(Path(mutants).resolve())]
-        if runs > 0:
-            argv += ["--runs", str(runs)]
-        proc = self._run_bp(argv, timeout_s=timeout_s)
-        if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp metrics failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        return self._parse_json(proc, "bp metrics")
-
-    def _feature_suite_and_runner(self, root: Path, feature_id: str) -> tuple[Path | None, dict[str, Any]]:
-        feature_dir = root / "specs" / feature_id
-        behaviors_path = feature_dir / "behaviors.yaml"
-        runner_path = feature_dir / "runner.yaml"
-        suite_path: Path | None = None
-        if behaviors_path.is_file():
-            pack = yaml.safe_load(behaviors_path.read_text(encoding="utf-8")) or {}
-            if isinstance(pack, dict) and pack.get("pack") and pack.get("version") is not None:
-                suite_name = f"{str(pack['pack']).replace('/', '.')}@{pack['version']}"
-                suite_path = root / "tests" / "frozen" / suite_name
-        runner: dict[str, Any] = {}
-        if runner_path.is_file():
-            raw = yaml.safe_load(runner_path.read_text(encoding="utf-8")) or {}
-            if isinstance(raw, dict):
-                runner = raw
-        return suite_path, runner
-
-    def verify_candidate(
-        self,
-        root: str | Path,
-        *,
-        base: str | None = None,
-        head: str | None = None,
-        target_feature: str | None = None,
-        checkout_head: bool | None = None,
-        holdout: str | Path | None = None,
-        auto_mutants: bool = False,
-        min_mutation_score: float | None = None,
-    ) -> GateReport:
-        """Delegate candidate verification directly to trusted `bp gate` (fail-closed)."""
-        project_root = Path(root).expanduser().resolve()
-        use_checkout = bool(checkout_head) if checkout_head is not None else bool(head)
-        return self.gate(
-            project_root,
-            base=base,
-            head=head,
-            features=(target_feature,) if target_feature else (),
-            checkout_head=use_checkout,
-            holdout=holdout,
-            auto_mutants=auto_mutants,
-            min_mutation_score=min_mutation_score,
         )

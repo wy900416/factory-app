@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import unittest
 
-from factory.feedback import build_violation_feedback, summarize_gate_report, summarize_spec_check
-from factory.gate import CheckReport, GateCheckItem, GateReport, SpecCheckReport
+from factory.feedback import (
+    build_violation_feedback,
+    summarize_contract_check,
+    summarize_gate_report,
+)
+from factory.gate import CheckReport, ContractCheckReport, GateCheckItem, GateReport
 
 
 class FeedbackTests(unittest.TestCase):
@@ -16,7 +20,7 @@ class FeedbackTests(unittest.TestCase):
             head=None,
             features=("001-demo",),
             checks=(
-                GateCheckItem(name="spec-check", ok=True, detail="ok"),
+                GateCheckItem(name="contract-check", ok=True, detail="ok"),
                 GateCheckItem(
                     name="check:001-demo",
                     ok=False,
@@ -46,9 +50,8 @@ class FeedbackTests(unittest.TestCase):
         b1 = summarize_gate_report(report, check_details=details, max_bytes=6144, repeat_count=0)
         self.assertIn("expected=hello\\n", b1.text)
         self.assertIn("actual=bye\\n", b1.text)
-        self.assertNotIn("spec-check", b1.text)
+        self.assertNotIn("contract-check", b1.text)
         self.assertNotIn("different approach", b1.text)
-        self.assertEqual(b1.categories, {"check": 1})
 
         b2 = summarize_gate_report(report, check_details=details, max_bytes=6144, repeat_count=2)
         self.assertIn("different approach", b2.text)
@@ -73,17 +76,24 @@ class FeedbackTests(unittest.TestCase):
         self.assertLessEqual(len(capped.text.encode("utf-8")), 512)
         self.assertIn("truncated", capped.text)
 
-    def test_violation_and_spec_check_feedback(self) -> None:
+    def test_violation_and_contract_check_feedback(self) -> None:
         v = build_violation_feedback(["specs/001/behaviors.yaml"], history_rewritten=True)
         self.assertIn("ROLLED BACK", v)
         self.assertIn("specs/001/behaviors.yaml", v)
 
-        sc = summarize_spec_check(
-            SpecCheckReport(
+        sc = summarize_contract_check(
+            ContractCheckReport(
                 ok=False,
                 errors=1,
                 warnings=0,
-                raw={"features": [{"feature": "001-demo", "issues": [{"level": "error", "message": "missing behaviors.yaml"}]}]},
+                raw={
+                    "features": [
+                        {
+                            "feature": "001-demo",
+                            "issues": [{"level": "error", "message": "missing behaviors.yaml"}],
+                        }
+                    ]
+                },
             )
         )
         self.assertIn("missing behaviors.yaml", sc)

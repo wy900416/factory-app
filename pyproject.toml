@@ -4,20 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "factory-app"
-version = "0.1.0"
-description = "Software Factory orchestrator: human intent, isolated agent execution, trusted behavior-pack verification."
+version = "0.2.0"
+description = "Unified behavior-contract verifier (bpack) and slim Software Factory orchestrator (factory)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0"]
 
 [project.scripts]
+bp = "bpack.cli:main"
 factory = "factory.cli:main"
 
 [tool.setuptools]
 include-package-data = true
 
 [tool.setuptools.packages.find]
-include = ["factory*"]
+include = ["bpack*", "factory*"]
 
 [tool.setuptools.package-data]
 factory = ["prompts/*.md"]

@@ -1,3 +1,0 @@
-source: factory/cli.py
-root: .
-python: "3.13.5"

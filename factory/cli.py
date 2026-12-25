@@ -19,7 +19,6 @@ from factory.escalation import load_escalation, parse_answers
 from factory.gate import GateError
 from factory.models import MODES, RunState
 from factory.orchestrator import Orchestrator
-from factory.report import format_report_markdown, summarize_runs
 from factory.store import RunStore, StoreError
 from factory.workspace import WorkspaceError
 
@@ -50,9 +49,7 @@ def _format_run_state(state: RunState) -> str:
 
 
 def _exit_for_state(state: RunState) -> int:
-    if state.status in ("delivered", "waiting_human"):
-        return 0
-    return 1
+    return 0 if state.status in ("delivered", "waiting_human") else 1
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -66,19 +63,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         integration_branch=args.integration_branch,
         force=args.force,
     )
-    _emit(
-        {"config": str(path), "repo": str(root)},
-        as_json=args.json,
-        text=f"initialized {path}",
-    )
+    _emit({"config": str(path), "repo": str(root)}, as_json=args.json, text=f"initialized {path}")
     return 0
 
 
 def cmd_adopt(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    orch = Orchestrator(root, cfg)
-    state = orch.run_adopt(
+    state = Orchestrator(root, cfg).run_adopt(
         source=args.source,
         feature_id=args.feature,
         title=args.title,
@@ -92,8 +84,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    orch = Orchestrator(root, cfg)
-    state = orch.run_request(
+    state = Orchestrator(root, cfg).run_request(
         args.request,
         mode=args.mode,
         feature_id=args.feature,
@@ -139,8 +130,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
     answers = parse_answers(args.answer)
     if not answers and not args.accept_chg:
         raise ValueError("pass --accept-chg and/or at least one --answer ID=VALUE")
-    orch = Orchestrator(root, cfg)
-    state = orch.approve(args.run_id, answers=answers, accept_chg=args.accept_chg)
+    state = Orchestrator(root, cfg).approve(args.run_id, answers=answers, accept_chg=args.accept_chg)
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
     return 0
 
@@ -148,8 +138,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
 def cmd_resume(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    orch = Orchestrator(root, cfg)
-    state = orch.resume(
+    state = Orchestrator(root, cfg).resume(
         args.run_id,
         retry=args.retry,
         extend_budget=args.extend_budget,
@@ -162,41 +151,25 @@ def cmd_resume(args: argparse.Namespace) -> int:
 def cmd_cleanup(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    orch = Orchestrator(root, cfg)
-    removed = orch.cleanup_workspaces(run_id=args.run_id)
+    removed = Orchestrator(root, cfg).cleanup_workspaces(run_id=args.run_id)
     _emit(
         {"removed": removed},
         as_json=args.json,
-        text=(
-            "\n".join(f"removed: {p}" for p in removed)
-            if removed
-            else "no temporary workspaces to remove"
-        ),
+        text="\n".join(f"removed: {p}" for p in removed) if removed else "no temporary workspaces to remove",
     )
-    return 0
-
-
-def cmd_report(args: argparse.Namespace) -> int:
-    root = Path(args.repo).expanduser().resolve()
-    store = RunStore(root)
-    summary = summarize_runs(store.list_runs(), last_n=args.last)
-    _emit(summary, as_json=args.json, text=format_report_markdown(summary))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="factory",
-        description="Software Factory orchestrator over behavior-pack.",
-    )
+    parser = argparse.ArgumentParser(prog="factory", description="Slim Software Factory orchestrator over bpack.")
     parser.add_argument("--version", action="version", version=f"factory {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="create factory.yaml in a target repository")
-    p_init.add_argument("--repo", default=".", help="target repository root")
-    p_init.add_argument("--owner", required=True, help="human owner recorded in factory.yaml")
-    p_init.add_argument("--bp-home", required=True, help="path to trusted behavior-pack checkout")
-    p_init.add_argument("--bp-commit", help="optional pinned behavior-pack git commit")
+    p_init.add_argument("--repo", default=".")
+    p_init.add_argument("--owner", required=True)
+    p_init.add_argument("--bp-home", help="optional path to an external trusted bpack checkout")
+    p_init.add_argument("--bp-commit", help="optional pinned bpack git commit")
     p_init.add_argument("--deliver", choices=DELIVER_MODES, default="branch")
     p_init.add_argument("--integration-branch", default="factory/integration")
     p_init.add_argument("--force", action="store_true")
@@ -204,23 +177,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_adopt = sub.add_parser("adopt", help="adopt an existing repository seam (ADOPT mode)")
-    p_adopt.add_argument("--repo", default=".", help="target repository root")
-    p_adopt.add_argument("--config", help="optional path to factory.yaml")
-    p_adopt.add_argument("--source", required=True, help="existing implementation entrypoint")
-    p_adopt.add_argument("--feature", help="optional existing feature id")
-    p_adopt.add_argument("--title", help="optional feature title")
+    p_adopt.add_argument("--repo", default=".")
+    p_adopt.add_argument("--config")
+    p_adopt.add_argument("--source", required=True)
+    p_adopt.add_argument("--feature")
+    p_adopt.add_argument("--title")
     p_adopt.add_argument("--auto-approve", action="store_true")
     p_adopt.add_argument("--keep-workspaces", action="store_true")
     p_adopt.add_argument("--json", action="store_true")
     p_adopt.set_defaults(func=cmd_adopt)
 
     p_run = sub.add_parser("run", help="run a requirement Markdown file through the factory")
-    p_run.add_argument("request", help="path to request.md")
-    p_run.add_argument("--repo", default=".", help="target repository root")
-    p_run.add_argument("--config", help="optional path to factory.yaml")
+    p_run.add_argument("request")
+    p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--config")
     p_run.add_argument("--mode", choices=MODES)
-    p_run.add_argument("--feature", help="optional target feature id")
-    p_run.add_argument("--title", help="optional feature title")
+    p_run.add_argument("--feature")
+    p_run.add_argument("--title")
     p_run.add_argument("--auto-approve", action="store_true")
     p_run.add_argument("--keep-workspaces", action="store_true")
     p_run.add_argument("--json", action="store_true")
@@ -228,14 +201,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="list runs or inspect one run")
     p_status.add_argument("run_id", nargs="?")
-    p_status.add_argument("--repo", default=".", help="target repository root")
+    p_status.add_argument("--repo", default=".")
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
-    p_approve = sub.add_parser("approve", help="answer escalation questions and/or accept CHG")
+    p_approve = sub.add_parser("approve", help="answer open questions or accept CHG")
     p_approve.add_argument("run_id")
-    p_approve.add_argument("--repo", default=".", help="target repository root")
-    p_approve.add_argument("--config", help="optional path to factory.yaml")
+    p_approve.add_argument("--repo", default=".")
+    p_approve.add_argument("--config")
     p_approve.add_argument("--answer", action="append", default=[], metavar="ID=VALUE")
     p_approve.add_argument("--accept-chg", action="store_true")
     p_approve.add_argument("--json", action="store_true")
@@ -243,26 +216,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_resume = sub.add_parser("resume", help="resume a paused, approved, or escalated run")
     p_resume.add_argument("run_id")
-    p_resume.add_argument("--repo", default=".", help="target repository root")
-    p_resume.add_argument("--config", help="optional path to factory.yaml")
-    p_resume.add_argument("--retry", action="store_true", help="allow resuming an escalated run")
-    p_resume.add_argument("--extend-budget", type=int, default=0, metavar="N", help="extend retry budget by N")
+    p_resume.add_argument("--repo", default=".")
+    p_resume.add_argument("--config")
+    p_resume.add_argument("--retry", action="store_true")
+    p_resume.add_argument("--extend-budget", type=int, default=0, metavar="N")
     p_resume.add_argument("--keep-workspaces", action="store_true")
     p_resume.add_argument("--json", action="store_true")
     p_resume.set_defaults(func=cmd_resume)
 
-    p_cleanup = sub.add_parser("cleanup", help="remove temporary external worktrees for delivered/old runs")
-    p_cleanup.add_argument("--repo", default=".", help="target repository root")
-    p_cleanup.add_argument("--config", help="optional path to factory.yaml")
-    p_cleanup.add_argument("--run-id", help="clean only this run id")
+    p_cleanup = sub.add_parser("cleanup", help="remove temporary external worktrees")
+    p_cleanup.add_argument("--repo", default=".")
+    p_cleanup.add_argument("--config")
+    p_cleanup.add_argument("--run-id")
     p_cleanup.add_argument("--json", action="store_true")
     p_cleanup.set_defaults(func=cmd_cleanup)
-
-    p_report = sub.add_parser("report", help="show M5 metrics across recent runs")
-    p_report.add_argument("--repo", default=".", help="target repository root")
-    p_report.add_argument("--last", type=int, help="limit to the latest N runs")
-    p_report.add_argument("--json", action="store_true")
-    p_report.set_defaults(func=cmd_report)
 
     return parser
 

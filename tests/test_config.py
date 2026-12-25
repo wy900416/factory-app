@@ -32,17 +32,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.bp_home, Path("/opt/bp").resolve())
         self.assertEqual(cfg.bp_commit, "abc1234")
         self.assertEqual(cfg.deliver, "branch")
+        self.assertFalse(cfg.policy.holdout)
         self.assertIn(".factory/runs/", (repo / ".gitignore").read_text(encoding="utf-8"))
         # Calling init again without force must fail.
         with self.assertRaises(ConfigError):
             init_config_file(repo, owner="tony", bp_home="/opt/bp")
+
+        # Optional bp_home defaults cleanly to None (uses bundled bpack).
+        repo2 = self.tw.tmp / "repo2"
+        repo2.mkdir()
+        init_config_file(repo2, owner="tony")
+        cfg2 = load_config(repo2)
+        self.assertIsNone(cfg2.bp_home)
 
     def test_protected_extra_unions_with_defaults_and_rejects_escape(self) -> None:
         repo = self.tw.tmp / "repo"
         repo.mkdir()
         (repo / "factory.yaml").write_text(
             "owner: tony\n"
-            "bp_home: /opt/bp\n"
             "policy:\n"
             "  protected_extra:\n"
             "    - config/prod.yaml\n"
@@ -57,7 +64,6 @@ class ConfigTests(unittest.TestCase):
 
         (repo / "factory.yaml").write_text(
             "owner: tony\n"
-            "bp_home: /opt/bp\n"
             "policy:\n"
             "  protected_extra: ['../escape']\n",
             encoding="utf-8",
@@ -67,7 +73,6 @@ class ConfigTests(unittest.TestCase):
 
         (repo / "factory.yaml").write_text(
             "owner: tony\n"
-            "bp_home: /opt/bp\n"
             "policy:\n"
             "  protected_extra: ['/etc/passwd']\n",
             encoding="utf-8",
@@ -78,21 +83,19 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_enums_and_budgets(self) -> None:
         repo = self.tw.tmp / "repo"
         repo.mkdir()
-        (repo / "factory.yaml").write_text(
-            "owner: tony\nbp_home: /opt/bp\ndeliver: ftp\n", encoding="utf-8"
-        )
+        (repo / "factory.yaml").write_text("owner: tony\ndeliver: ftp\n", encoding="utf-8")
         with self.assertRaises(ConfigError):
             load_config(repo)
 
         (repo / "factory.yaml").write_text(
-            "owner: tony\nbp_home: /opt/bp\nbudgets:\n  coding_attempts: 0\n",
+            "owner: tony\nbudgets:\n  coding_attempts: 0\n",
             encoding="utf-8",
         )
         with self.assertRaises(ConfigError):
             load_config(repo)
 
         (repo / "factory.yaml").write_text(
-            "owner: tony\nbp_home: /opt/bp\npolicy:\n  probe: maybe\n",
+            "owner: tony\npolicy:\n  sandbox: maybe\n",
             encoding="utf-8",
         )
         with self.assertRaises(ConfigError):

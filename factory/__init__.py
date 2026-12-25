@@ -1,5 +1,3 @@
-"""factory-app: Software Factory orchestrator over behavior-pack."""
+"""factory-app: slim Software Factory orchestrator over isolated bpack verification."""
 
-from __future__ import annotations
-
-__version__ = "0.1.0"
+__version__ = "0.2.0"

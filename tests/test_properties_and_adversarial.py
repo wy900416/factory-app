@@ -1,33 +1,25 @@
-"""Property-based and adversarial security/correctness tests for factory-app."""
+"""Property-based and adversarial security/correctness tests against real bundled bpack."""
 
 from __future__ import annotations
 
-import json
-import os
 import random
-import shutil
 import string
-import sys
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from factory.config import BudgetsConfig, DriversConfig, FactoryConfig, PolicyConfig
-from factory.drivers.base import AgentTask, SandboxError, ToolPolicy, wrap_with_bwrap
-from factory.drivers.copilot_acp import CopilotAcpDriver
+from factory.drivers.base import SandboxError, wrap_with_bwrap
 from factory.drivers.mock import CallbackDriver
-from factory.gate import GateExecutionError, GateReport, GateRunner
+from factory.gate import GateExecutionError, GateReport
 from factory.orchestrator import Orchestrator
-from factory.store import RunStore
-from factory.workspace import WorkspaceError, WorkspaceManager, compute_contract_digest
-from tests.helpers import TempWorkspace, create_fake_bp, git, init_git_repo, write_sample_contract
+from factory.workspace import WorkspaceError, WorkspaceManager
+from tests.helpers import TempWorkspace, git, init_git_repo, write_sample_contract
 
 
 class PropertyAndAdversarialTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tw = TempWorkspace()
-        self.bp_dir, self.bp_commit = create_fake_bp(self.tw.tmp / "bp")
         self.repo = init_git_repo(self.tw.tmp / "repo")
 
     def tearDown(self) -> None:
@@ -36,11 +28,8 @@ class PropertyAndAdversarialTests(unittest.TestCase):
     def _cfg(
         self,
         *,
-        probe: str = "never",
-        spec_review: str = "auto",
-        holdout: bool = True,
+        holdout: bool = False,
         require_holdout: bool = False,
-        auto_mutants: bool = False,
         verify_discriminating: bool = False,
         coding_attempts: int = 3,
         contract_attempts: int = 3,
@@ -48,36 +37,36 @@ class PropertyAndAdversarialTests(unittest.TestCase):
     ) -> FactoryConfig:
         return FactoryConfig(
             owner="tony",
-            bp_home=self.bp_dir,
-            bp_commit=self.bp_commit,
+            bp_home=None,
             deliver=deliver,
-            drivers=DriversConfig(contract="mock", coding="mock", probe=()),
+            drivers=DriversConfig(contract="mock", coding="mock"),
             budgets=BudgetsConfig(
                 contract_attempts=contract_attempts,
                 coding_attempts=coding_attempts,
-                spec_review_attempts=2,
                 stuck_repeat_limit=3,
             ),
             policy=PolicyConfig(
-                probe=probe,
-                spec_review=spec_review,
                 holdout=holdout,
                 require_holdout=require_holdout,
-                auto_mutants=auto_mutants,
                 verify_discriminating=verify_discriminating,
             ),
         )
 
     # ------------------------------------------------------------------
-    # Adversarial 1: Fail-Closed (holdout error, missing holdout, empty gate)
+    # Adversarial 1: Fail-Closed (holdout missing, empty gate, gate error)
     # ------------------------------------------------------------------
     def test_adversarial_1_fail_closed_never_delivers(self) -> None:
         req = self.tw.tmp / "request.md"
         req.write_text("# Echo\n\nEcho arg.\n", encoding="utf-8")
 
-        def contract_fn(task):
+        def contract_fn_with_holdout(task):
             fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
             write_sample_contract(task.workdir, fid, include_holdout=True)
+            return 0, "ok"
+
+        def contract_fn_no_holdout(task):
+            fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
+            write_sample_contract(task.workdir, fid, include_holdout=False)
             return 0, "ok"
 
         def coding_fn(task):
@@ -86,17 +75,24 @@ class PropertyAndAdversarialTests(unittest.TestCase):
             )
             return 0, "ok"
 
-        # Case 1A: Missing/deleted holdout file -> MUST escalate, never deliver.
+        # Case 1A: Holdout file disappears before VERIFY -> MUST escalate fail-closed, never deliver.
+        holdout_to_delete: dict[str, Path] = {}
+
+        def coding_delete_holdout(task):
+            coding_fn(task)
+            if "path" in holdout_to_delete and holdout_to_delete["path"].is_file():
+                holdout_to_delete["path"].unlink()
+            return 0, "ok"
+
         orch = Orchestrator(
             self.repo,
             self._cfg(holdout=True, require_holdout=True, coding_attempts=2),
-            contract_driver=CallbackDriver(contract_fn, name="c"),
-            coding_driver=CallbackDriver(coding_fn, name="code"),
+            contract_driver=CallbackDriver(contract_fn_with_holdout, name="c"),
+            coding_driver=CallbackDriver(coding_delete_holdout, name="code"),
         )
         waiting = orch.run_request(req)
         self.assertEqual(waiting.status, "waiting_human")
-        self.assertIsNotNone(waiting.holdout_path)
-        Path(waiting.holdout_path).unlink()  # type: ignore[arg-type]
+        holdout_to_delete["path"] = orch.store.holdout_dir(waiting.run_id) / "holdout.jsonl"
         orch.approve(waiting.run_id, accept_chg=True)
         done = orch.resume(waiting.run_id)
         self.assertEqual(done.status, "escalated")
@@ -108,14 +104,14 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         orch2 = Orchestrator(
             repo2,
             self._cfg(holdout=False, require_holdout=False, coding_attempts=2),
-            contract_driver=CallbackDriver(contract_fn, name="c"),
+            contract_driver=CallbackDriver(contract_fn_no_holdout, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="code"),
         )
         w2 = orch2.run_request(req)
         orch2.approve(w2.run_id, accept_chg=True)
         empty_rep = GateReport(root=str(repo2), base=None, head=None, features=(), checks=())
         self.assertFalse(empty_rep.ok)
-        with patch.object(orch2.gate, "verify_candidate", return_value=empty_rep):
+        with patch.object(orch2.gate, "gate", return_value=empty_rep):
             d2 = orch2.resume(w2.run_id)
         self.assertEqual(d2.status, "escalated")
         self.assertEqual(d2.escalation_reason, "empty_gate_report")
@@ -126,12 +122,12 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         orch3 = Orchestrator(
             repo3,
             self._cfg(holdout=False, require_holdout=False, coding_attempts=1),
-            contract_driver=CallbackDriver(contract_fn, name="c"),
+            contract_driver=CallbackDriver(contract_fn_no_holdout, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="code"),
         )
         w3 = orch3.run_request(req)
         orch3.approve(w3.run_id, accept_chg=True)
-        with patch.object(orch3.gate, "verify_candidate", side_effect=GateExecutionError("boom")):
+        with patch.object(orch3.gate, "gate", side_effect=GateExecutionError("boom")):
             d3 = orch3.resume(w3.run_id)
         self.assertEqual(d3.status, "escalated")
         self.assertIsNone(d3.delivery_ref)
@@ -203,6 +199,9 @@ class PropertyAndAdversarialTests(unittest.TestCase):
 
         def coding_fn(task):
             seen_masked.extend(task.tool_policy.masked_paths)
+            # Coding agent's corpus.jsonl must NEVER contain the holdout trace!
+            corpus_text = (task.workdir / "specs" / "001-echo" / "corpus.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("secret", corpus_text)
             (task.workdir / "src" / "app.py").write_text(
                 "import sys\nprint(f'echo:{sys.argv[1]}')\n", encoding="utf-8"
             )
@@ -217,7 +216,7 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         waiting = orch.run_request(req)
         orch.approve(waiting.run_id, accept_chg=True)
         done = orch.resume(waiting.run_id)
-        self.assertEqual(done.status, "delivered")
+        self.assertEqual(done.status, "delivered", done.last_error)
 
         # ZERO holdout / transcript / contract-ws / .factory files inside target repo!
         self.assertFalse((self.repo / ".factory").exists())
@@ -305,7 +304,6 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         # Answer second question -> resume loops back to CONTRACT.
         orch.approve(w1.run_id, answers={"OQ-002": "drop"})
         w2 = orch.resume(w1.run_id)
-        # Round 2 STILL had `- [ ] Follow-up question?` so MUST escalate again (no `and not state.answers` bug!).
         self.assertEqual(w2.status, "waiting_human")
         self.assertEqual(w2.escalation_reason, "open_questions")
         self.assertEqual(len(w2.pending_decisions), 1)
@@ -315,56 +313,6 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         w3 = orch.resume(w2.run_id)
         self.assertEqual(w3.status, "waiting_human")
         self.assertEqual(w3.escalation_reason, "chg_approval")
-
-    # ------------------------------------------------------------------
-    # Adversarial 5: Independent SPEC_REVIEW catches missing requirement
-    # ------------------------------------------------------------------
-    def test_adversarial_5_spec_review_catches_missing_requirement(self) -> None:
-        req = self.tw.tmp / "request.md"
-        req.write_text("# Tool\n\n1. Echo input.\n2. Support --upper flag.\n", encoding="utf-8")
-        c_calls = {"n": 0}
-
-        def contract_fn(task):
-            c_calls["n"] += 1
-            fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
-            write_sample_contract(task.workdir, fid, include_holdout=False)
-            if c_calls["n"] == 2:
-                self.assertIn("--upper", task.prompt)
-            return 0, "ok"
-
-        r_calls = {"n": 0}
-
-        def reviewer_fn(task):
-            r_calls["n"] += 1
-            # Ensure reviewer has NO source code or transcripts.
-            self.assertFalse((task.workdir / "src").exists())
-            self.assertFalse((task.workdir / "transcripts").exists())
-            if r_calls["n"] == 1:
-                return 0, json.dumps({
-                    "ok": False,
-                    "missing_requirements": ["Support --upper flag from REQUEST.md"],
-                    "contradictions": [],
-                    "unasked_assumptions": [],
-                })
-            return 0, json.dumps({
-                "ok": True,
-                "missing_requirements": [],
-                "contradictions": [],
-                "unasked_assumptions": [],
-            })
-
-        orch = Orchestrator(
-            self.repo,
-            self._cfg(spec_review="always", holdout=False),
-            contract_driver=CallbackDriver(contract_fn, name="c", vendor="v1"),
-            coding_driver=CallbackDriver(lambda t: (0, "ok"), name="code", vendor="v1"),
-            reviewer_driver=CallbackDriver(reviewer_fn, name="rev", vendor="v2"),
-        )
-        waiting = orch.run_request(req)
-        self.assertEqual(waiting.status, "waiting_human")
-        self.assertEqual(waiting.escalation_reason, "chg_approval")
-        self.assertEqual(c_calls["n"], 2)
-        self.assertEqual(r_calls["n"], 2)
 
     # ------------------------------------------------------------------
     # Property-based test: randomized hostile paths/symlinks in sync_contract_back
@@ -382,14 +330,10 @@ class PropertyAndAdversarialTests(unittest.TestCase):
 
         snapshot = ws.export_contract_workspace(target_dir, export_dir)
 
-        # Mutate pre-existing shared corpus file -> MUST be rejected.
         (export_dir / "corpus" / "shared.txt").write_text("tampered", encoding="utf-8")
-        # Modify other feature -> MUST be rejected.
         (export_dir / "specs" / "002-other" / "spec.md").write_text("hijack", encoding="utf-8")
-        # Write wrong CHG file -> MUST be rejected when allowed_change_path is pinned.
         (export_dir / "changes").mkdir(exist_ok=True)
         (export_dir / "changes" / "CHG-999.yaml").write_text("status: accepted\n", encoding="utf-8")
-        # Random filenames under forbidden prefixes & symlinks.
         outside = self.tw.tmp / "outside.txt"
         outside.write_text("secret", encoding="utf-8")
         for _ in range(30):
@@ -401,7 +345,6 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         sym = export_dir / "specs" / "001-target" / "escape.md"
         sym.symlink_to(outside)
 
-        # Legitimate writes to target feature + assigned CHG MUST succeed (with CHG forced proposed).
         (export_dir / "specs" / "001-target" / "spec.md").write_text("ok", encoding="utf-8")
         (export_dir / "changes" / "CHG-1.yaml").write_text("status: accepted\n", encoding="utf-8")
 
@@ -423,27 +366,8 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         self.assertIn("status: proposed", (target_dir / "changes" / "CHG-1.yaml").read_text(encoding="utf-8"))
 
     # ------------------------------------------------------------------
-    # P2: ACP non-blocking hang timeout + resume --retry --extend-budget
+    # Recovery: resume --retry --extend-budget + auto cleanup
     # ------------------------------------------------------------------
-    def test_acp_timeout_on_hung_server_without_newline(self) -> None:
-        hung = self.tw.tmp / "hung_acp.py"
-        hung.write_text("import time; time.sleep(30)\n", encoding="utf-8")
-        driver = CopilotAcpDriver(executable=sys.executable)
-        driver.build_command = lambda: [sys.executable, str(hung)]  # type: ignore[method-assign]
-        t0 = time.monotonic()
-        res = driver.run(
-            AgentTask(
-                role="coding",
-                workdir=self.repo,
-                prompt="hi",
-                timeout_s=1,
-                transcript_path=self.tw.tmp / "hung.log",
-            )
-        )
-        elapsed = time.monotonic() - t0
-        self.assertEqual(res.exit_code, 124)
-        self.assertLess(elapsed, 8.0)
-
     def test_resume_retry_extend_budget_and_cleanup(self) -> None:
         req = self.tw.tmp / "request.md"
         req.write_text("# Echo\n\nEcho arg.\n", encoding="utf-8")
@@ -475,13 +399,11 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         esc = orch.resume(w.run_id)
         self.assertEqual(esc.status, "escalated")
 
-        # Without --retry, resume raises WorkspaceError.
         with self.assertRaises(WorkspaceError):
             orch.resume(esc.run_id)
 
-        # With --retry --extend-budget 2, run recovers and delivers + auto-cleans workspaces!
         done = orch.resume(esc.run_id, retry=True, extend_budget=2)
-        self.assertEqual(done.status, "delivered")
+        self.assertEqual(done.status, "delivered", done.last_error)
         self.assertFalse((orch.store.workspaces_dir / done.run_id / "impl-ws").exists())
 
 

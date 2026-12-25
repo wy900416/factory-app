@@ -1,4 +1,4 @@
-"""Subprocess CLI E2E test for `python3 -m factory`."""
+"""Subprocess CLI E2E test for `python3 -m factory` using bundled real bpack."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from tests.helpers import TempWorkspace, create_fake_bp, init_git_repo
+from tests.helpers import TempWorkspace, init_git_repo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -18,7 +18,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class CliE2ETests(unittest.TestCase):
     def setUp(self) -> None:
         self.tw = TempWorkspace()
-        self.bp_dir, self.bp_commit = create_fake_bp(self.tw.tmp / "bp")
         self.repo = init_git_repo(self.tw.tmp / "app")
 
     def tearDown(self) -> None:
@@ -34,31 +33,27 @@ class CliE2ETests(unittest.TestCase):
             check=False,
         )
 
-    def test_version_init_run_status_approve_resume_report(self) -> None:
+    def test_version_init_run_status_approve_resume_cleanup(self) -> None:
         ver = self._run_cli("--version")
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("factory 0.1.0", ver.stdout)
+        self.assertIn("factory 0.2.0", ver.stdout)
 
+        # Init WITHOUT --bp-home (auto-discovers bundled bpack in isolated subprocess).
         init_proc = self._run_cli(
             "init",
             "--repo",
             str(self.repo),
             "--owner",
             "tony",
-            "--bp-home",
-            str(self.bp_dir),
-            "--bp-commit",
-            self.bp_commit[:7],
             "--deliver",
             "branch",
             "--json",
         )
         self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
 
-        # Configure script driver inside factory.yaml so CLI exercises real driver dispatch.
         driver_script = self.tw.tmp / "agent.py"
         driver_script.write_text(
-            "import json, os, sys\n"
+            "import json, os\n"
             "from pathlib import Path\n"
             "import yaml\n"
             "role = os.environ['FACTORY_ROLE']\n"
@@ -66,13 +61,33 @@ class CliE2ETests(unittest.TestCase):
             "if role == 'contract':\n"
             "    fid = next(p.name for p in (wd / 'specs').iterdir() if p.is_dir() and p.name.startswith('001-'))\n"
             "    (wd / 'specs' / 'systems').mkdir(parents=True, exist_ok=True)\n"
-            "    (wd / 'specs' / 'systems' / 's.boundary.yaml').write_text(yaml.safe_dump({'system': 's', 'version': 1, 'owner': 'tony', 'comparators': [{'path': 'exit_code', 'kind': 'exact'}, {'path': 'stdout', 'kind': 'exact'}, {'path': 'stderr', 'kind': 'exact'}], 'unknowns': []}), encoding='utf-8')\n"
+            "    boundary = {\n"
+            "        'system': 's', 'version': 1, 'owner': 'tony', 'declared_at': '2026-12-23',\n"
+            "        'faces': {\n"
+            "            'upstream': [{'protocol': 'cli', 'operations': ['run'], 'auth': 'none'}],\n"
+            "            'user': [{'surface': 'terminal', 'observables': ['stdout', 'stderr', 'exit_code']}],\n"
+            "            'downstream': [],\n"
+            "        },\n"
+            "        'outcomes': {'ok': 'exit 0'},\n"
+            "        'state': {'files': {'mode': 'read-only', 'paths': 'per trace', 'reset': 'none'}},\n"
+            "        'env': {'clock': {'mode': 'real'}, 'network': 'none'},\n"
+            "        'comparators': [{'path': 'exit_code', 'mode': 'exact'}, {'path': 'stdout', 'mode': 'exact'}, {'path': 'stderr', 'mode': 'exact'}],\n"
+            "        'exclude': [], 'unknowns': [],\n"
+            "    }\n"
+            "    (wd / 'specs' / 'systems' / 's.boundary.yaml').write_text(yaml.safe_dump(boundary, sort_keys=False), encoding='utf-8')\n"
             "    fdir = wd / 'specs' / fid\n"
-            "    (fdir / 'behaviors.yaml').write_text(yaml.safe_dump({'pack': 's/cli', 'version': 1, 'boundary': 's@1', 'owner': 'tony', 'updated_at': '2026-12-23', 'behaviors': [{'id': 'BEH-1', 'title': 'echo', 'requirements': ['FR-001'], 'examples': ['TR-0001', 'TR-0002'], 'since': 's/cli@1'}]}), encoding='utf-8')\n"
-            "    (fdir / 'corpus.jsonl').write_text(json.dumps({'id': 'TR-0001', 'behavior': 'BEH-1', 'boundary': 's@1', 'outcome': 'ok', 'inbound': {'argv': ['hi']}, 'state': {'paths': []}, 'env': {'clock': '2026-01-01T00:00:00Z'}, 'outbound': {'exit_code': 0, 'stdout': 'echo:hi\\n', 'stderr': ''}, 'source': 'hand'}) + '\\n' + json.dumps({'id': 'TR-0002', 'behavior': 'BEH-1', 'boundary': 's@1', 'outcome': 'ok', 'inbound': {'argv': ['secret']}, 'state': {'paths': []}, 'env': {'clock': '2026-01-01T00:00:00Z'}, 'outbound': {'exit_code': 0, 'stdout': 'echo:secret\\n', 'stderr': ''}, 'source': 'hand', 'holdout': True}) + '\\n', encoding='utf-8')\n"
-            "    (fdir / 'runner.yaml').write_text(yaml.safe_dump({'source': 'src/app.py', 'root': '.'}), encoding='utf-8')\n"
+            "    (fdir / 'spec.md').write_text('---\\nfeature: ' + fid + '\\n---\\n# Echo\\n\\n## Open questions\\n- [x] None.\\n', encoding='utf-8')\n"
+            "    pack = {\n"
+            "        'pack': 's/cli', 'version': 1, 'boundary': 's@1', 'owner': 'tony', 'updated_at': '2026-12-23',\n"
+            "        'behaviors': [{'id': 'BEH-1', 'title': 'echo', 'requirements': ['FR-001'], 'examples': ['TR-0001'],\n"
+            "                       'given': 'arg', 'when': 'run', 'then': 'echo', 'comparators': ['exit_code', 'stdout', 'stderr'],\n"
+            "                       'invariants': [], 'since': 's/cli@1'}],\n"
+            "    }\n"
+            "    (fdir / 'behaviors.yaml').write_text(yaml.safe_dump(pack, sort_keys=False), encoding='utf-8')\n"
+            "    (fdir / 'corpus.jsonl').write_text(json.dumps({'id': 'TR-0001', 'behavior': 'BEH-1', 'boundary': 's@1', 'outcome': 'ok', 'inbound': {'argv': ['hi']}, 'state': {'paths': []}, 'env': {'clock': '2026-01-01T00:00:00Z'}, 'outbound': {'exit_code': 0, 'stdout': 'echo:hi\\n', 'stderr': ''}, 'source': 'hand'}) + '\\n', encoding='utf-8')\n"
+            "    (fdir / 'runner.yaml').write_text(yaml.safe_dump({'source': 'src/app.py', 'root': '.', 'commands': ['run']}, sort_keys=False), encoding='utf-8')\n"
             "    (wd / 'changes').mkdir(exist_ok=True)\n"
-            "    (wd / 'changes' / 'CHG-1.yaml').write_text(yaml.safe_dump({'change': 'CHG-1', 'pack': 's/cli@1', 'boundary': 's@1', 'behaviors': ['BEH-1'], 'owner': 'tony', 'status': 'proposed'}), encoding='utf-8')\n"
+            "    (wd / 'changes' / 'CHG-1.yaml').write_text(yaml.safe_dump({'change': 'CHG-1', 'pack': 's/cli@1', 'boundary': 's@1', 'behaviors': ['BEH-1'], 'reason': 'init', 'owner': 'tony', 'status': 'proposed', 'declared_at': '2026-12-23'}, sort_keys=False), encoding='utf-8')\n"
             "else:\n"
             "    (wd / 'src' / 'app.py').write_text(\"import sys\\nprint('echo:' + sys.argv[1])\\n\", encoding='utf-8')\n"
             "print('done')\n",
@@ -83,10 +98,8 @@ class CliE2ETests(unittest.TestCase):
         cfg["drivers"] = {
             "contract": "script",
             "coding": "script",
-            "probe": [],
             "options": {"script": {"command": [sys.executable, str(driver_script)]}},
         }
-        cfg["policy"]["probe"] = "never"
         cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
         req = self.tw.tmp / "request.md"
@@ -109,13 +122,10 @@ class CliE2ETests(unittest.TestCase):
         res_proc = self._run_cli("resume", rid, "--repo", str(self.repo), "--json")
         self.assertEqual(res_proc.returncode, 0, res_proc.stderr)
         done = json.loads(res_proc.stdout)
-        self.assertEqual(done["status"], "delivered")
+        self.assertEqual(done["status"], "delivered", done)
 
-        rep_proc = self._run_cli("report", "--repo", str(self.repo), "--last", "5", "--json")
-        self.assertEqual(rep_proc.returncode, 0, rep_proc.stderr)
-        rep = json.loads(rep_proc.stdout)
-        self.assertEqual(rep["total_runs"], 1)
-        self.assertEqual(rep["by_status"]["delivered"], 1)
+        cl_proc = self._run_cli("cleanup", "--repo", str(self.repo), "--json")
+        self.assertEqual(cl_proc.returncode, 0, cl_proc.stderr)
 
 
 if __name__ == "__main__":

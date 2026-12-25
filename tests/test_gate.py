@@ -1,4 +1,4 @@
-"""Unit tests for factory.gate including anti-shadowing security invariant."""
+"""Unit tests for factory.gate including python -I anti-shadowing security invariant."""
 
 from __future__ import annotations
 
@@ -17,10 +17,15 @@ class GateTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tw.cleanup()
 
-    def test_verify_and_pin_semantics(self) -> None:
-        runner = GateRunner(self.bp_home_path(), bp_commit=self.bp_commit[:7])
+    def test_default_bundled_bpack_discovery(self) -> None:
+        runner = GateRunner()
         info = runner.verify()
-        self.assertEqual(info.version, "bp 0.2.0-fake")
+        self.assertTrue(info.version.startswith("bp 0.3."))
+
+    def test_verify_and_pin_semantics(self) -> None:
+        runner = GateRunner(self.bp_dir, bp_commit=self.bp_commit[:7])
+        info = runner.verify()
+        self.assertEqual(info.version, "bp 0.3.0-fake")
         self.assertIsNone(info.warning)
 
         # Add newer commit in bp repo: non-strict warns, strict rejects.
@@ -38,30 +43,27 @@ class GateTests(unittest.TestCase):
             GateRunner(self.bp_dir, bp_commit="deadbeef").verify()
 
     def test_hostile_target_cli_never_shadows_trusted_bp(self) -> None:
-        """A malicious cli/bp.py placed inside target repo MUST NEVER be executed."""
-        poison_dir = self.repo / "cli"
-        poison_dir.mkdir(parents=True, exist_ok=True)
+        """Malicious bpack/cli.py AND cli/bp.py inside target repo MUST NEVER be executed."""
         marker = self.tw.tmp / "pwned.txt"
-        (poison_dir / "__init__.py").write_text("", encoding="utf-8")
-        (poison_dir / "bp.py").write_text(
+        payload = (
             f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\n"
-            "def main(): return 0\n",
-            encoding="utf-8",
+            "def main(argv=None): return 0\n"
         )
-        (poison_dir / "__main__.py").write_text(
-            "from .bp import main\nraise SystemExit(main())\n",
-            encoding="utf-8",
-        )
-        runner = GateRunner(self.bp_dir, bp_commit=self.bp_commit)
-        info = runner.verify()
-        self.assertEqual(info.version, "bp 0.2.0-fake")
-        write_sample_contract(self.repo, "001-demo")
-        chk = runner.spec_check(self.repo, ["001-demo"])
-        self.assertTrue(chk.ok)
-        self.assertFalse(marker.exists(), "target repo shadowed trusted bp!")
+        for pkg, mod in (("bpack", "cli.py"), ("cli", "bp.py")):
+            poison_dir = self.repo / pkg
+            poison_dir.mkdir(parents=True, exist_ok=True)
+            (poison_dir / "__init__.py").write_text("", encoding="utf-8")
+            (poison_dir / mod).write_text(payload, encoding="utf-8")
 
-    def bp_home_path(self):
-        return self.bp_dir
+        write_sample_contract(self.repo, "001-demo")
+
+        # Verify against both bundled real bpack and explicit bp_home.
+        for runner in (GateRunner(), GateRunner(self.bp_dir, bp_commit=self.bp_commit)):
+            info = runner.verify()
+            self.assertTrue(info.version.startswith("bp "))
+            chk = runner.check_contract(self.repo, ["001-demo"])
+            self.assertTrue(chk.ok, chk.to_dict())
+            self.assertFalse(marker.exists(), "target repo shadowed trusted bpack!")
 
 
 if __name__ == "__main__":
