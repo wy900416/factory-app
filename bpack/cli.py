@@ -174,7 +174,7 @@ def cmd_check(args) -> int:
         boundary,
         pack,
         corpus_path,
-        source=None if actuals is not None else _resolve(source, root),
+        source=None if (actuals is not None or not source) else _resolve(source, root),
         interpreter=interpreter,
         runner_config=runner_cfg or None,
         actuals=actuals,
