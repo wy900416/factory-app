@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from bpack.compare import compare
+from bpack.compare import ComparatorError, compare, resolve, validate_comparator
 from bpack.corpus import load_corpus
 from bpack.http_runner import is_http_boundary
 from bpack.kafka_runner import is_kafka_boundary
@@ -51,6 +51,18 @@ _KAFKA_STUBS: dict[str, str] = {
     "kafka_noop": "import sys\nsys.exit(0)\n",
     "kafka_crash": "import sys\nsys.stderr.write('error\\n')\nsys.exit(1)\n",
 }
+
+
+def _trace_kills_stub(expected: dict, actual: dict, comparators: list[dict]) -> bool:
+    for spec in comparators:
+        validate_comparator(spec)
+        resolve(expected, spec["path"])
+    try:
+        return bool(compare(expected, actual, comparators))
+    except ComparatorError:
+        # Expected observation and comparator specs are valid; stub actual is missing
+        # a required path (e.g. an uncreated SQLite table) or has an invalid type.
+        return True
 
 
 def verify_discriminating(
@@ -101,7 +113,7 @@ def verify_discriminating(
                     errors.append(f"{bid}: no public traces to kill trivial stub {stub_name!r}")
                     continue
                 killed = any(
-                    bool(compare(trace.outbound, actuals[trace.id], comparators))
+                    _trace_kills_stub(trace.outbound, actuals[trace.id], comparators)
                     for trace in beh_traces
                     if trace.id in actuals
                 )
