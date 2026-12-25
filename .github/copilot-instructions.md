@@ -1,8 +1,10 @@
 <!-- BEGIN behavior-pack:managed -->
-## Behavior-pack
+## Behavior-pack & Factory (`bpack` + `factory`)
 
-For work on a behavior-pack feature, select the `behavior-pack` custom agent
-and load the `behavior-pack` skill. The managed behavior-pack section in
-`AGENTS.md` is the repository operating contract.
+The managed section in `AGENTS.md` is the repository operating contract for
+`bpack` (`bp` CLI) workflows, and `docs/DESIGN.md` defines the merged
+`bpack` + `factory` architecture (single-stage contract landing and
+subprocess-isolated `bp gate`). Follow `AGENTS.md`, `README.md`, and
+`docs/DESIGN.md`.
 
 <!-- END behavior-pack:managed -->

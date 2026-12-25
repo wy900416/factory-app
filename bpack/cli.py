@@ -108,7 +108,10 @@ def cmd_check_contract(args) -> int:
 
 def cmd_trace(args) -> int:
     root = _root(args)
-    fdir = default_feature(root) if args.feature is None else resolve_feature(root, args.feature)
+    if args.feature and args.feature_opt and args.feature != args.feature_opt:
+        raise ValueError(f"conflicting feature arguments: {args.feature!r} vs --feature {args.feature_opt!r}")
+    selector = args.feature_opt or args.feature
+    fdir = default_feature(root) if selector is None else resolve_feature(root, selector)
     mat = trace_matrix(root, fdir)
     if args.json:
         print(json.dumps(mat, ensure_ascii=False, indent=2))
@@ -119,7 +122,18 @@ def cmd_trace(args) -> int:
 
 
 def cmd_prompt(args) -> int:
-    _write(build_contract_prompt(args.feature), args.out, _root(args))
+    root = _root(args)
+    if args.feature and args.feature_opt and args.feature != args.feature_opt:
+        raise ValueError(f"conflicting feature arguments: {args.feature!r} vs --feature {args.feature_opt!r}")
+    selector = args.feature_opt or args.feature
+    if selector is None:
+        feature_id = default_feature(root).name
+    else:
+        try:
+            feature_id = resolve_feature(root, selector).name
+        except Exception:  # noqa: BLE001 - allow prompt generation before directory exists
+            feature_id = selector
+    _write(build_contract_prompt(feature_id), args.out, root)
     return 0
 
 
@@ -393,12 +407,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tr = sub.add_parser("trace", help="show FR -> BEH -> TR mapping")
     p_tr.add_argument("feature", nargs="?")
+    p_tr.add_argument("--feature", dest="feature_opt")
     p_tr.add_argument("--root", default=".")
     p_tr.add_argument("--json", action="store_true")
     p_tr.set_defaults(func=cmd_trace)
 
     p_pr = sub.add_parser("prompt", help="emit contract authoring prompt")
-    p_pr.add_argument("feature")
+    p_pr.add_argument("feature", nargs="?")
+    p_pr.add_argument("--feature", dest="feature_opt")
     p_pr.add_argument("--root", default=".")
     p_pr.add_argument("--out")
     p_pr.set_defaults(func=cmd_prompt)

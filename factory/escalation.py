@@ -50,7 +50,7 @@ def extract_open_questions(spec_path: str | Path) -> list[DecisionItem]:
 
 
 def open_questions_to_decisions(open_questions: Sequence[dict[str, Any]]) -> list[DecisionItem]:
-    """Convert structured `bp spec check --json` open_questions into DecisionItems."""
+    """Convert structured `bp check-contract --json` open_questions into DecisionItems."""
     items: list[DecisionItem] = []
     for idx, oq in enumerate(open_questions, 1):
         qid = str(oq.get("id") or f"OQ-{idx:03d}")
