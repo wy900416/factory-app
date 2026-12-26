@@ -406,10 +406,10 @@ def create_feature(root: Path, title: str, owner: str = "unassigned", *, slug_ov
 def build_contract_prompt(feature_id: str) -> str:
     return (
         f"Author the executable behavior contract for `{feature_id}`:\n"
-        f"- `specs/systems/<system>.boundary.yaml` (faces, outcomes, state, env, comparators, unknowns: [])\n"
+        f"- `specs/systems/<system>.boundary.yaml` (faces [cli/http/kafka], outcomes, state, env, comparators, unknowns: [])\n"
         f"- `specs/{feature_id}/behaviors.yaml` (stable `BEH-*`, `requirements: [FR-...]`, `examples: [TR-...]`, `comparators`, `since`)\n"
         f"- `specs/{feature_id}/corpus.jsonl` (complete input/output traces covering every declared outcome)\n"
-        f"- `specs/{feature_id}/runner.yaml` (`source`, `root`, and optional `protocol: http` / `interpreter`)\n"
+        f"- `specs/{feature_id}/runner.yaml` (`source`, `root`, and optional `protocol: http|kafka` / `drain_timeout` / `settle_ms` / `exit_mode` / `interpreter`)\n"
         f"- `specs/{feature_id}/spec.md` (concise notes + `## Open questions` for any unresolved ambiguity)\n"
     )
 
@@ -420,7 +420,7 @@ def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
         f"# Brownfield Behavior Discovery (`{feature_id}`)\n\n"
         f"{src_note}"
         f"Inspect the existing implementation (read-only; do NOT modify source code) and draft:\n"
-        f"1. `specs/systems/<system>.boundary.yaml` (upstream CLI/HTTP operations, outcomes, state `read-only`/`inside`, downstream HTTP stubs, comparators)\n"
+        f"1. `specs/systems/<system>.boundary.yaml` (upstream CLI/HTTP/Kafka operations, outcomes, state `read-only`/`inside`, downstream HTTP/Kafka stubs, comparators)\n"
         f"2. `specs/{feature_id}/behaviors.yaml` (linking `requirements: [FR-...]`, `examples: [TR-...]`, discriminating traces)\n"
         f"3. `specs/{feature_id}/corpus.jsonl` (complete reproducible traces)\n"
         f"4. `specs/{feature_id}/runner.yaml`\n"

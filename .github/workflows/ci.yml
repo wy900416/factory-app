@@ -29,7 +29,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package
-        run: python -m pip install -e .
+        run: python -m pip install -e ".[kafka]"
 
       - name: Run full bpack + factory unit, adversarial, and integration tests
         run: python -m unittest discover -s tests -t . -v

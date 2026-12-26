@@ -202,7 +202,7 @@ def run_kafka(
                             if time.monotonic() >= deadline:
                                 terminated_cleanly = True
                                 break
-                            time.sleep(0.02)
+                            time.sleep(0.01)
                         if proc.poll() is None:
                             proc.terminate()
                             try:

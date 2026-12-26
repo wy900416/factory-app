@@ -905,15 +905,49 @@ class Orchestrator:
                 holdout_arg = state.holdout_path
 
             try:
-                verify_report = self.gate.gate(
-                    impl_ws,
-                    base=state.contract_commit,
-                    head=candidate_commit,
-                    allow_inline_chg=False,
-                    features=(state.feature_id,),
-                    checkout_head=True,
-                    holdout=holdout_arg,
-                )
+                covered_features = [
+                    d.name
+                    for d in sorted((impl_ws / "specs").iterdir())
+                    if d.is_dir() and (d / "behaviors.yaml").is_file()
+                ] if (impl_ws / "specs").is_dir() else [state.feature_id]
+                if holdout_arg is None or len(covered_features) <= 1:
+                    # Single `bp gate` pass covers all features (and private holdout when single-feature).
+                    verify_report = self.gate.gate(
+                        impl_ws,
+                        base=state.contract_commit,
+                        head=candidate_commit,
+                        allow_inline_chg=False,
+                        features=(state.feature_id,) if holdout_arg is not None else (),
+                        checkout_head=True,
+                        holdout=holdout_arg,
+                    )
+                else:
+                    # Multi-feature + holdout: run whole-repo regression gate plus target-feature holdout.
+                    repo_report = self.gate.gate(
+                        impl_ws,
+                        base=state.contract_commit,
+                        head=candidate_commit,
+                        allow_inline_chg=False,
+                        features=(),
+                        checkout_head=True,
+                    )
+                    holdout_report = self.gate.gate(
+                        impl_ws,
+                        base=None,
+                        head=candidate_commit,
+                        allow_inline_chg=False,
+                        features=(state.feature_id,),
+                        checkout_head=True,
+                        holdout=holdout_arg,
+                    )
+                    holdout_checks = tuple(c for c in holdout_report.checks if c.name.startswith("holdout"))
+                    verify_report = GateReport(
+                        root=repo_report.root,
+                        base=repo_report.base,
+                        head=repo_report.head,
+                        features=repo_report.features,
+                        checks=repo_report.checks + holdout_checks,
+                    )
             except Exception as exc:  # noqa: BLE001
                 self._log(state, "verify_error", {"attempt": attempt, "error": str(exc)})
                 feedback = f"VERIFY gate execution error: {exc}"

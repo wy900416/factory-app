@@ -1,6 +1,6 @@
 ---
 doc: factory-app post-merge hardening & validation plan
-status: proposed
+status: completed
 owner: tony
 date: 2026-12-25
 ---
@@ -89,20 +89,35 @@ date: 2026-12-25
 **目标**：验证 `factory-app` 在真实业务场景（而非仅 mock 测试）下的可用性，特别是刚接入的离线 Mock Kafka Broker 与第三方 Kafka 客户端的协议兼容性。
 
 ### 任务清单
-- [ ] **Kafka 真实第三方客户端兼容性测试**
+- [x] **Kafka 真实第三方客户端兼容性测试**
   - 在安装 `pip install -e ".[kafka]"`（`kafka-python-ng`）的环境下，新增可选集成测试（无包时自动 `unittest.skipUnless`）：
     - 使用真实 `KafkaProducer` 向 `MockKafkaBroker` 发送消息（含 key、value、headers、gzip/uncompressed）；
     - 使用真实 `KafkaConsumer`（含 consumer group `FindCoordinator / JoinGroup / SyncGroup / Fetch / OffsetCommit` 全流程）从 `MockKafkaBroker` 消费预置消息并提交 offset。
   - 修复真实客户端握手过程中暴露出的任何线协议细节问题。
-- [ ] **演练场景 A（HTTP + SQLite 存量/增量服务）**
+- [x] **演练场景 A（HTTP + SQLite 存量/增量服务）**
   - 在独立测试仓跑通：`factory init` → `factory run request.md` → `factory approve --answer / --accept-chg` → `factory resume` → `bp gate --checkout-head` → `factory cleanup`。
   - 检查 Contract-Agent 产出的契约质量、Coding-Agent 触发 L2 回滚时的反馈压缩可读性。
-- [ ] **演练场景 B（Kafka Consumer + Producer Worker 服务）**
+- [x] **演练场景 B（Kafka Consumer + Producer Worker 服务）**
   - 跑通一个消费上游 topic、产出下游事件并提交 offset 的真实 Worker，验证 `drain_timeout`、`settle_ms`、`exit_mode: auto` 与 `bp freeze --verify-discriminating` 在真实实现上的稳定性。
 
 ### 验收标准
 - `kafka-python-ng` 真实 Producer / Consumer 对接 `MockKafkaBroker` 全流程通过。
 - 两个真实演练场景无人工改代码即可走完 `CONTRACT -> APPROVAL -> IMPLEMENT -> VERIFY -> DELIVER` 闭环，并将发现的痛点记录为下一轮迭代输入。
+
+### 实战演练发现与已落地修复记录（Iteration Findings）
+
+1. **已修复：`MockKafkaBroker` 空轮询/心跳刷新 `_last_activity` 导致 `settle_ms` 失效**：
+   - 真实 `kafka-python-ng` `KafkaConsumer` 在排空预置消息后会持续发送空 `Fetch` 与 `Heartbeat`；此前 `_dispatch` 无条件刷新 `_last_activity` 导致常驻 Worker 每次卡满 `drain_timeout`。已改为仅在有实际数据的 `Fetch` 及控制/写入请求上刷新活动时间戳，排空收敛从秒级降至 ~100ms。
+2. **已修复：`MockKafkaBroker` `ListOffsets` 按时间戳查询（`offsets_for_times`）协议细节**：
+   - 补齐 `ts >= 0` 时按 `record.timestamp_ms >= ts` 查找并返回真实 `(timestamp, offset)`（越界返回 `(-1, -1)`），`kafka-python-ng` `offsets_for_times()` 完全兼容。
+3. **已修复：`verify_discriminating` 在空 SQLite/FS 状态 stub 缺失嵌套比较路径时误抛 `ComparatorError`**：
+   - 先校验期望 `outbound` 路径合法性；若平凡 stub 因未建表/未写文件导致 `actual` 缺失路径，现正确判定为该平凡 stub 被击杀。
+4. **已修复：`factory` 多 feature 增量（`INCREMENT`）`VERIFY` 阶段跨 feature 回归防护**：
+   - `Orchestrator` 在 `VERIFY` 阶段现对全仓已覆盖 features 运行 `bp gate --checkout-head`（并在启用 holdout 时合并目标 feature 的私有 holdout 检查），防止增量改动静默破坏存量基线。
+5. **已修复：`bp check` 缺省 `source` 空字符串误解析为工作区根目录，以及 `bp prompt`/`bp discover`/`coding.md` 补齐 Kafka 指引**。
+6. **下一轮迭代输入备忘**：
+   - **SQLite 空库表级比较器约定**：当请求在建表前提前返回（如 HTTP 400/404）且 `state.<db>: empty` 时，`observe_state` 返回 `{}`；契约比较器推荐使用 `state.<db>`（而非 `state.<db>.<table>`）或提供空表 schema `seed.sql`。
+   - **`deliver: branch` 下的集成基线推进**：默认 `deliver: branch` 交付到 `factory/<run_id>` 后，人工合并进主分支时需同步推进 `factory/integration`（或使用 `deliver: local-commit` 自动推进），后续可考虑提供 `factory land <run_id>` 辅助命令。
 
 ---
 

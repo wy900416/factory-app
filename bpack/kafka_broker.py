@@ -475,7 +475,7 @@ class MockKafkaBroker:
         class Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
                 sock: socket.socket = self.request
-                sock.settimeout(0.1)
+                sock.settimeout(0.02)
                 while not broker._stopped:
                     try:
                         hdr = _recv_exact(sock, 4)
@@ -504,7 +504,7 @@ class MockKafkaBroker:
         self._server = _ThreadingTCPServer((self.host, 0), Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(
-            target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
         self._thread.start()
         return self.bootstrap_servers
@@ -603,8 +603,9 @@ class MockKafkaBroker:
         corr_id = r.read_int32()
         _client_id = r.read_nullable_string()
 
-        with self._lock:
-            self._last_activity = time.monotonic()
+        if api_key not in (API_FETCH, API_HEARTBEAT):
+            with self._lock:
+                self._last_activity = time.monotonic()
 
         if api_key == API_API_VERSIONS:
             body = self._handle_api_versions(api_version)
@@ -802,14 +803,26 @@ class MockKafkaBroker:
                     if version == 0:
                         _max_num = r.read_int32()
                     log = self._topics.get(topic, {}).get(pid, [])
-                    offset = 0 if ts == -2 else len(log)
+                    if ts == -2:
+                        res_ts, offset = -1, 0
+                    elif ts == -1:
+                        res_ts, offset = -1, len(log)
+                    else:
+                        matched = next((rec for rec in log if rec.timestamp_ms >= ts), None)
+                        if matched is not None:
+                            res_ts, offset = matched.timestamp_ms, matched.offset
+                        else:
+                            res_ts, offset = -1, -1
                     out.extend(_w_int32(pid))
                     out.extend(_w_int16(ERR_NONE))
                     if version == 0:
-                        out.extend(_w_int32(1))
-                        out.extend(_w_int64(offset))
+                        if offset < 0:
+                            out.extend(_w_int32(0))
+                        else:
+                            out.extend(_w_int32(1))
+                            out.extend(_w_int64(offset))
                     else:
-                        out.extend(_w_int64(-1))  # timestamp
+                        out.extend(_w_int64(res_ts))
                         out.extend(_w_int64(offset))
         return bytes(out)
 
