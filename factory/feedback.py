@@ -114,11 +114,40 @@ def summarize_gate_report(
     return FeedbackBundle(text=text, signature=signature, failed_checks=failed_names)
 
 
-def summarize_contract_check(report: ContractCheckReport, *, max_bytes: int = 6144) -> str:
+def contract_check_issues(report: ContractCheckReport, *, max_items: int = 20) -> list[str]:
+    """Return formatted contract check error/warning messages for logging and signatures."""
+    items: list[str] = []
+    for feat in report.raw.get("features") or []:
+        fid = feat.get("feature", "?")
+        for issue in feat.get("issues") or []:
+            items.append(f"[{fid}:{issue.get('level', 'error')}] {issue.get('message', '')}")
+    return items[:max_items]
+
+
+def contract_check_signature(report: ContractCheckReport) -> str:
+    """Stable hash of contract validation issues for stuck-loop detection."""
+    parts: list[str] = []
+    for feat in report.raw.get("features") or []:
+        fid = feat.get("feature", "?")
+        for issue in feat.get("issues") or []:
+            if issue.get("level", "error") == "error":
+                parts.append(f"{fid}:{issue.get('code', '')}:{issue.get('message', '')}")
+    if not parts:
+        return ""
+    return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
+
+
+def summarize_contract_check(report: ContractCheckReport, *, max_bytes: int = 6144, repeat_count: int = 0) -> str:
     lines = [
         f"## Contract Check Failed ({report.errors} error(s), {report.warnings} warning(s))",
         "",
     ]
+    if repeat_count >= 2:
+        lines += [
+            "> **Note:** The exact same contract validation errors repeated in consecutive attempts. "
+            "Re-read the schema rules and worked example carefully and fix every listed error.",
+            "",
+        ]
     for feat in report.raw.get("features") or []:
         fid = feat.get("feature", "?")
         for issue in feat.get("issues") or []:

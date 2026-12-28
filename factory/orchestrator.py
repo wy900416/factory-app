@@ -20,6 +20,8 @@ from factory.escalation import (
 )
 from factory.feedback import (
     build_violation_feedback,
+    contract_check_issues,
+    contract_check_signature,
     summarize_contract_check,
     summarize_gate_report,
 )
@@ -634,12 +636,33 @@ class Orchestrator:
                     reason=f"adopt baseline for {state.feature_id}",
                 )
                 state.metadata.pop("contract_feedback", None)
+                state.last_failure_signature = None
+                state.repeat_failure_count = 0
                 self.store.save_state(state)
                 return state
+            issues = contract_check_issues(check, max_items=10)
             self._emit_progress(
-                f"contract check failed ({check.errors} errors, {check.warnings} warnings); retrying"
+                f"contract check failed ({check.errors} errors, {check.warnings} warnings):"
             )
-            feedback = summarize_contract_check(check, max_bytes=self.config.budgets.feedback_max_bytes)
+            for item in issues:
+                self._emit_progress(f"  - {item}")
+            sig = contract_check_signature(check)
+            if sig and sig == state.last_failure_signature:
+                state.repeat_failure_count += 1
+            else:
+                state.last_failure_signature = sig
+                state.repeat_failure_count = 1
+            if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                return self._escalate(
+                    state, "contract_stuck_loop",
+                    f"identical contract validation failure repeated {state.repeat_failure_count} times: {'; '.join(issues[:3])}",
+                    worktree_for_summary=wt,
+                )
+            feedback = summarize_contract_check(
+                check,
+                max_bytes=self.config.budgets.feedback_max_bytes,
+                repeat_count=state.repeat_failure_count,
+            )
             state.metadata["contract_feedback"] = feedback
             self.store.save_state(state)
 
@@ -741,12 +764,33 @@ class Orchestrator:
                     reason=f"{state.mode.lower()} contract for {state.feature_id}",
                 )
                 state.metadata.pop("contract_feedback", None)
+                state.last_failure_signature = None
+                state.repeat_failure_count = 0
                 self.store.save_state(state)
                 return state
+            issues = contract_check_issues(check, max_items=10)
             self._emit_progress(
-                f"contract check failed ({check.errors} errors, {check.warnings} warnings); retrying"
+                f"contract check failed ({check.errors} errors, {check.warnings} warnings):"
             )
-            feedback = summarize_contract_check(check, max_bytes=self.config.budgets.feedback_max_bytes)
+            for item in issues:
+                self._emit_progress(f"  - {item}")
+            sig = contract_check_signature(check)
+            if sig and sig == state.last_failure_signature:
+                state.repeat_failure_count += 1
+            else:
+                state.last_failure_signature = sig
+                state.repeat_failure_count = 1
+            if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                return self._escalate(
+                    state, "contract_stuck_loop",
+                    f"identical contract validation failure repeated {state.repeat_failure_count} times: {'; '.join(issues[:3])}",
+                    worktree_for_summary=wt,
+                )
+            feedback = summarize_contract_check(
+                check,
+                max_bytes=self.config.budgets.feedback_max_bytes,
+                repeat_count=state.repeat_failure_count,
+            )
             state.metadata["contract_feedback"] = feedback
             self.store.save_state(state)
 
