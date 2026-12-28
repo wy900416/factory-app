@@ -14,7 +14,16 @@ deliver: branch        # pr | branch | local-commit
 drivers:
   contract: copilot-headless
   coding: copilot-headless
-  # Optional per-driver overrides (executable, extra_args, model, command, etc.)
+  # Optional per-driver overrides (executable, command, prompt_mode, extra_args, model, debug, etc.)
+  # Example wrapper for copilot-headless:
+  # options:
+  #   copilot-headless:
+  #     command: ["my-copilot-wrapper", "run", "--"]
+  #     # Or full template with placeholders ({prompt}, {prompt_file}, {workdir}, {model}):
+  #     # command: ["my-copilot-wrapper", "--prompt-file", "{prompt_file}", "--cwd", "{workdir}"]
+  #     prompt_mode: arg   # arg | stdin
+  #     extra_args: []
+  #     debug: true
   options: {}
 
 budgets:

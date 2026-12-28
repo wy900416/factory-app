@@ -90,6 +90,83 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(res.exit_code, 0)
         self.assertIn("contract my-prompt", res.summary)
 
+    def test_copilot_custom_wrapper_and_debug_output(self) -> None:
+        # 1. Wrapper prefix mode
+        wrapper = self.tw.tmp / "wrap.py"
+        wrapper.write_text(
+            "import sys\nprint('wrap-args:', ' '.join(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        messages: list[str] = []
+        cp_prefix = CopilotHeadlessDriver(
+            options={"command": [sys.executable, str(wrapper)], "model": "gpt-test", "debug": True}
+        )
+        t_path = self.tw.tmp / "copilot-prefix.log"
+        res = cp_prefix.run(
+            AgentTask(
+                role="contract",
+                workdir=self.wd,
+                prompt="secret-prompt-text",
+                timeout_s=30,
+                transcript_path=t_path,
+                on_progress=messages.append,
+            )
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("-p secret-prompt-text --model gpt-test", res.summary)
+        joined = "\n".join(messages)
+        cmd_line = next(m for m in messages if m.startswith("[copilot-headless] command:"))
+        self.assertIn("<prompt:18 chars>", cmd_line)
+        self.assertNotIn("secret-prompt-text", cmd_line)
+        self.assertIn("env_keys:", joined)
+        self.assertIn("[copilot-headless] stdout (tail):", joined)
+        transcript = t_path.read_text(encoding="utf-8")
+        self.assertIn("# command:", transcript)
+        self.assertIn("# sandbox: none", transcript)
+        self.assertIn("# env_keys:", transcript)
+        self.assertIn("# prompt_chars: 18", transcript)
+
+        # 2. Template mode with {prompt_file} and {workdir}
+        tpl_wrapper = self.tw.tmp / "tpl_wrap.py"
+        tpl_wrapper.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "print(Path(sys.argv[1]).read_text(encoding='utf-8'), sys.argv[2])\n",
+            encoding="utf-8",
+        )
+        cp_tpl = CopilotHeadlessDriver(
+            options={"command": [sys.executable, str(tpl_wrapper), "{prompt_file}", "{workdir}"]}
+        )
+        res_tpl = cp_tpl.run(
+            AgentTask(
+                role="coding",
+                workdir=self.wd,
+                prompt="hello-file-prompt",
+                timeout_s=30,
+                transcript_path=self.tw.tmp / "copilot-tpl.log",
+            )
+        )
+        self.assertEqual(res_tpl.exit_code, 0)
+        self.assertIn("hello-file-prompt", res_tpl.summary)
+        self.assertIn(str(self.wd), res_tpl.summary)
+
+        # 3. Stdin prompt mode
+        stdin_wrapper = self.tw.tmp / "stdin_wrap.py"
+        stdin_wrapper.write_text("import sys\nprint('stdin:' + sys.stdin.read())\n", encoding="utf-8")
+        cp_stdin = CopilotHeadlessDriver(
+            options={"command": [sys.executable, str(stdin_wrapper)], "prompt_mode": "stdin"}
+        )
+        res_stdin = cp_stdin.run(
+            AgentTask(
+                role="coding",
+                workdir=self.wd,
+                prompt="via-stdin",
+                timeout_s=30,
+                transcript_path=self.tw.tmp / "copilot-stdin.log",
+            )
+        )
+        self.assertEqual(res_stdin.exit_code, 0)
+        self.assertIn("stdin:via-stdin", res_stdin.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

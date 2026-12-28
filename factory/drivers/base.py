@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol, Sequence
+from typing import Any, Callable, Literal, Protocol, Sequence
 
 from factory.config import DEFAULT_ENV_ALLOWLIST
 
@@ -42,6 +43,7 @@ class AgentTask:
     env: dict[str, str] = field(default_factory=dict)
     transcript_path: Path | None = None
     env_allowlist: tuple[str, ...] = DEFAULT_ENV_ALLOWLIST
+    on_progress: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,19 @@ def _default_transcript_path(task: AgentTask) -> Path:
     return fallback
 
 
+def _format_cmd_for_log(cmd: Sequence[str], prompt: str) -> str:
+    """Format a command line for debug logs without dumping huge prompts."""
+    display: list[str] = []
+    for arg in cmd:
+        if prompt and arg == prompt:
+            display.append(f"<prompt:{len(prompt)} chars>")
+        elif prompt and prompt in arg:
+            display.append(arg.replace(prompt, f"<prompt:{len(prompt)} chars>"))
+        else:
+            display.append(arg)
+    return shlex.join(display)
+
+
 def run_subprocess_driver(
     cmd: Sequence[str],
     task: AgentTask,
@@ -147,6 +162,7 @@ def run_subprocess_driver(
     driver_name: str,
     input_text: str | None = None,
     summary_parser=None,
+    debug: bool = False,
 ) -> AgentResult:
     """Execute a driver subprocess, capture full transcript, and handle timeouts cleanly."""
     transcript_path = _default_transcript_path(task)
@@ -159,6 +175,15 @@ def run_subprocess_driver(
             masked_paths=task.tool_policy.masked_paths,
         )
     env = filter_env(task.env, allowlist=task.env_allowlist)
+    cmd_display = _format_cmd_for_log(final_cmd, task.prompt)
+    env_keys = ", ".join(sorted(env.keys())) or "(none)"
+
+    if task.on_progress is not None:
+        task.on_progress(f"[{driver_name}] workdir: {task.workdir}")
+        task.on_progress(f"[{driver_name}] command: {cmd_display}")
+        task.on_progress(
+            f"[{driver_name}] sandbox: {task.tool_policy.sandbox} | env_keys: {env_keys}"
+        )
 
     started = time.monotonic()
     exit_code = 1
@@ -200,6 +225,11 @@ def run_subprocess_driver(
             f"# driver: {driver_name}",
             f"# role: {task.role}",
             f"# workdir: {task.workdir}",
+            f"# command: {cmd_display}",
+            f"# sandbox: {task.tool_policy.sandbox}",
+            f"# env_keys: {env_keys}",
+            f"# prompt_chars: {len(task.prompt)}",
+            f"# input_via_stdin: {input_text is not None}",
             f"# exit_code: {exit_code}",
             f"# duration_s: {duration_s}",
             "",
@@ -212,6 +242,15 @@ def run_subprocess_driver(
         ]
     )
     transcript_path.write_text(transcript, encoding="utf-8", newline="\n")
+
+    if task.on_progress is not None and (debug or exit_code != 0):
+        if stderr.strip():
+            tail_err = stderr.strip()[-1000:]
+            task.on_progress(f"[{driver_name}] stderr (tail):\n{tail_err}")
+        if stdout.strip():
+            tail_out = stdout.strip()[-1000:]
+            task.on_progress(f"[{driver_name}] stdout (tail):\n{tail_out}")
+        task.on_progress(f"[{driver_name}] full transcript: {transcript_path}")
 
     usage: dict[str, Any] | None = None
     if summary_parser is not None:

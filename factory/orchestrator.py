@@ -597,6 +597,7 @@ class Orchestrator:
                 ),
                 transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
+                on_progress=self._emit_progress if self._on_progress is not None else None,
             )
             self._emit_progress(
                 f"adopt attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
@@ -696,6 +697,7 @@ class Orchestrator:
                 ),
                 transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
+                on_progress=self._emit_progress if self._on_progress is not None else None,
             )
             self._emit_progress(
                 f"contract attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
@@ -924,6 +926,7 @@ class Orchestrator:
                 ),
                 transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
+                on_progress=self._emit_progress if self._on_progress is not None else None,
             )
             self._emit_progress(
                 f"coding attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
