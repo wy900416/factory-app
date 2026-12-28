@@ -30,6 +30,11 @@ def _emit(payload: dict[str, Any], *, as_json: bool, text: str) -> None:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
+def _progress_logger(message: str) -> None:
+    sys.stderr.write(f"[factory] {message}\n")
+    sys.stderr.flush()
+
+
 def _format_run_state(state: RunState) -> str:
     lines = [
         f"run: {state.run_id}",
@@ -70,7 +75,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_adopt(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    state = Orchestrator(root, cfg).run_adopt(
+    state = Orchestrator(root, cfg, on_progress=_progress_logger).run_adopt(
         source=args.source,
         feature_id=args.feature,
         title=args.title,
@@ -84,7 +89,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    state = Orchestrator(root, cfg).run_request(
+    state = Orchestrator(root, cfg, on_progress=_progress_logger).run_request(
         args.request,
         mode=args.mode,
         feature_id=args.feature,
@@ -138,7 +143,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
 def cmd_resume(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
-    state = Orchestrator(root, cfg).resume(
+    state = Orchestrator(root, cfg, on_progress=_progress_logger).resume(
         args.run_id,
         retry=args.retry,
         extend_budget=args.extend_budget,

@@ -7,7 +7,7 @@ import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
@@ -151,6 +151,7 @@ class Orchestrator:
         workspace: WorkspaceManager | None = None,
         contract_driver: AgentDriver | None = None,
         coding_driver: AgentDriver | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).expanduser().resolve()
         self.config = config
@@ -167,6 +168,11 @@ class Orchestrator:
         )
         self._contract_driver = contract_driver
         self._coding_driver = coding_driver
+        self._on_progress = on_progress
+
+    def _emit_progress(self, message: str) -> None:
+        if self._on_progress is not None:
+            self._on_progress(message)
 
     def _get_contract_driver(self) -> AgentDriver:
         if self._contract_driver is None:
@@ -182,9 +188,12 @@ class Orchestrator:
         self.store.append_event(state.run_id, event, stage=state.stage, data=data)
 
     def _record_bp(self, state: RunState) -> None:
+        self._emit_progress("verifying bpack...")
         info = self.gate.verify()
         state.bp_version = info.version
         state.bp_commit = info.commit
+        commit_short = f" ({info.commit[:12]})" if info.commit else ""
+        self._emit_progress(f"bpack verified: {info.version}{commit_short}")
         self._log(state, "bp_verified", info.to_dict())
 
     def _budget_ext(self, state: RunState) -> int:
@@ -233,6 +242,8 @@ class Orchestrator:
             state.stage = "ESCALATED"
             state.last_error = summary
         self._log(state, "escalation_written", {"reason": reason, "summary": summary, "waiting_human": waiting_human})
+        kind = "waiting for human" if waiting_human else "escalated"
+        self._emit_progress(f"{kind}: {reason} — {summary}")
         self.store.save_state(state)
         return state
 
@@ -310,14 +321,22 @@ class Orchestrator:
                 base_commit=base_commit,
                 metadata={"keep_workspaces": keep_workspaces, "auto_approve": auto_approve},
             )
+            self._emit_progress(
+                f"run {state.run_id} created (mode=ADOPT, source={source}, run_dir={self.store.run_dir(state.run_id)})"
+            )
             self._record_bp(state)
+            self._emit_progress("creating contract worktree...")
             wt = self._ensure_contract_worktree(state)
+            self._emit_progress(f"initializing bpack workspace in {wt}...")
             self.gate.init_workspace(wt, self.config.owner)
 
             if not state.feature_id:
                 feat_title = title or f"Baseline for {Path(source).name}"
                 state.feature_id = self.gate.new_feature(wt, feat_title, self.config.owner)
                 self._log(state, "feature_created", {"feature_id": state.feature_id})
+                self._emit_progress(f"created feature {state.feature_id}")
+            else:
+                self._emit_progress(f"using feature {state.feature_id}")
             state.metadata["change_id"] = _next_change_id(wt)
             state.stage = "CONTRACT"
             self.store.save_state(state)
@@ -356,8 +375,13 @@ class Orchestrator:
                     "keep_workspaces": keep_workspaces,
                 },
             )
+            self._emit_progress(
+                f"run {state.run_id} created (mode={resolved_mode}, run_dir={self.store.run_dir(state.run_id)})"
+            )
             self._record_bp(state)
+            self._emit_progress("creating contract worktree...")
             wt = self._ensure_contract_worktree(state)
+            self._emit_progress(f"initializing bpack workspace in {wt}...")
             self.gate.init_workspace(wt, self.config.owner)
 
             if not state.feature_id:
@@ -370,6 +394,9 @@ class Orchestrator:
                     feat_title = f"Feature {feat_title}"
                 state.feature_id = self.gate.new_feature(wt, feat_title, self.config.owner)
                 self._log(state, "feature_created", {"feature_id": state.feature_id})
+                self._emit_progress(f"created feature {state.feature_id}")
+            else:
+                self._emit_progress(f"using feature {state.feature_id}")
             state.metadata["change_id"] = _next_change_id(wt)
             state.stage = "CONTRACT"
             self.store.save_state(state)
@@ -556,6 +583,7 @@ class Orchestrator:
                 },
             )
             self.store.write_prompt(state.run_id, f"adopt-{attempt}.md", prompt)
+            transcript = self.store.transcript_path(state.run_id, f"adopt-{attempt}.log")
             task = AgentTask(
                 role="contract",
                 workdir=wt,
@@ -567,26 +595,39 @@ class Orchestrator:
                     sandbox=self.config.policy.sandbox,
                     masked_paths=self.store.masked_paths_for_agent(),
                 ),
-                transcript_path=self.store.transcript_path(state.run_id, f"adopt-{attempt}.log"),
+                transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
             )
+            self._emit_progress(
+                f"adopt attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
+                f"(timeout={task.timeout_s}s, transcript={transcript})"
+            )
             result = driver.run(task)
+            self._emit_progress(
+                f"adopt attempt {attempt}/{max_attempts} finished (exit={result.exit_code}, duration={result.duration_s}s)"
+            )
             self._log(state, "contract_attempt", {"attempt": attempt, "driver": driver.name, "exit_code": result.exit_code})
             reverted = self.ws.check_and_revert_adopt_source(wt, state.base_commit or "HEAD")
             if reverted:
+                self._emit_progress(f"reverted {len(reverted)} unauthorized source edit(s): {', '.join(reverted)}")
                 feedback = "## Source Modification Blocked\nReverted:\n" + "\n".join(f"- `{p}`" for p in reverted)
                 state.metadata["contract_feedback"] = feedback
                 self.store.save_state(state)
                 continue
             if result.exit_code != 0:
+                self._emit_progress(f"driver failed: {result.summary[:200]}")
                 feedback = f"Discovery exited with code {result.exit_code}: {result.summary}"
                 state.metadata["contract_feedback"] = feedback
                 self.store.save_state(state)
                 continue
 
+            self._emit_progress(f"checking contract for {state.feature_id}...")
             check = self.gate.check_contract(wt, [state.feature_id])
             self.store.write_gate_report(state.run_id, f"contract-check-adopt-{attempt}.json", check.to_dict())
             if check.ok:
+                self._emit_progress(
+                    f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
+                )
                 state.change_path = _ensure_chg_file_exists(
                     wt, state.feature_id, change_id, self.config.owner,
                     reason=f"adopt baseline for {state.feature_id}",
@@ -594,6 +635,9 @@ class Orchestrator:
                 state.metadata.pop("contract_feedback", None)
                 self.store.save_state(state)
                 return state
+            self._emit_progress(
+                f"contract check failed ({check.errors} errors, {check.warnings} warnings); retrying"
+            )
             feedback = summarize_contract_check(check, max_bytes=self.config.budgets.feedback_max_bytes)
             state.metadata["contract_feedback"] = feedback
             self.store.save_state(state)
@@ -638,6 +682,7 @@ class Orchestrator:
                 },
             )
             self.store.write_prompt(state.run_id, f"contract-{attempt}.md", prompt)
+            transcript = self.store.transcript_path(state.run_id, f"contract-{attempt}.log")
             task = AgentTask(
                 role="contract",
                 workdir=export_ws,
@@ -649,10 +694,17 @@ class Orchestrator:
                     sandbox=self.config.policy.sandbox,
                     masked_paths=self.store.masked_paths_for_agent(),
                 ),
-                transcript_path=self.store.transcript_path(state.run_id, f"contract-{attempt}.log"),
+                transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
             )
+            self._emit_progress(
+                f"contract attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
+                f"(timeout={task.timeout_s}s, transcript={transcript})"
+            )
             result = driver.run(task)
+            self._emit_progress(
+                f"contract attempt {attempt}/{max_attempts} finished (exit={result.exit_code}, duration={result.duration_s}s)"
+            )
             sync = self.ws.sync_contract_back(
                 export_ws, wt, snapshot,
                 target_feature=state.feature_id,
@@ -668,14 +720,19 @@ class Orchestrator:
                 },
             )
             if result.exit_code != 0:
+                self._emit_progress(f"driver failed: {result.summary[:200]}")
                 feedback = f"Contract agent exited with code {result.exit_code}: {result.summary}"
                 state.metadata["contract_feedback"] = feedback
                 self.store.save_state(state)
                 continue
 
+            self._emit_progress(f"checking contract for {state.feature_id}...")
             check = self.gate.check_contract(wt, [state.feature_id])
             self.store.write_gate_report(state.run_id, f"contract-check-{attempt}.json", check.to_dict())
             if check.ok:
+                self._emit_progress(
+                    f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
+                )
                 found_chg = _find_latest_change_path(wt, sync.synced, expected_change_id=change_id)
                 state.change_path = found_chg or _ensure_chg_file_exists(
                     wt, state.feature_id, change_id, self.config.owner,
@@ -684,6 +741,9 @@ class Orchestrator:
                 state.metadata.pop("contract_feedback", None)
                 self.store.save_state(state)
                 return state
+            self._emit_progress(
+                f"contract check failed ({check.errors} errors, {check.warnings} warnings); retrying"
+            )
             feedback = summarize_contract_check(check, max_bytes=self.config.budgets.feedback_max_bytes)
             state.metadata["contract_feedback"] = feedback
             self.store.save_state(state)
@@ -733,6 +793,7 @@ class Orchestrator:
                     )
 
             holdout_file = self.store.holdout_dir(state.run_id) / "holdout.jsonl" if self.config.policy.holdout else None
+            self._emit_progress(f"freezing suite for {state.feature_id}...")
             freeze_out = self.gate.freeze(
                 wt,
                 state.feature_id,
@@ -748,6 +809,7 @@ class Orchestrator:
             elif self.config.policy.holdout and self.config.policy.require_holdout:
                 state.holdout_required = True
 
+            self._emit_progress("committing contract...")
             state.contract_commit = self.ws.commit_contract_single_stage(
                 wt,
                 state.feature_id,
@@ -757,6 +819,7 @@ class Orchestrator:
             )
             self._log(state, "contract_committed", {"commit": state.contract_commit})
 
+            self._emit_progress(f"running bp protect on contract commit {state.contract_commit[:12]}...")
             protect = self.gate.protect(
                 wt, base=base_ref, head=state.contract_commit, allow_inline_chg=True,
             )
@@ -771,6 +834,7 @@ class Orchestrator:
                 )
 
             if state.mode == "ADOPT":
+                self._emit_progress(f"running bp gate for ADOPT baseline {state.feature_id}...")
                 gate_rep = self.gate.gate(
                     wt,
                     base=base_ref,
@@ -845,6 +909,7 @@ class Orchestrator:
                 },
             )
             self.store.write_prompt(state.run_id, f"coding-{attempt}.md", prompt)
+            transcript = self.store.transcript_path(state.run_id, f"coding-{attempt}.log")
             task = AgentTask(
                 role="coding",
                 workdir=impl_ws,
@@ -857,10 +922,17 @@ class Orchestrator:
                     masked_paths=self.store.masked_paths_for_agent(),
                     sandbox=self.config.policy.sandbox,
                 ),
-                transcript_path=self.store.transcript_path(state.run_id, f"coding-{attempt}.log"),
+                transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
             )
+            self._emit_progress(
+                f"coding attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
+                f"(timeout={task.timeout_s}s, transcript={transcript})"
+            )
             result = driver.run(task)
+            self._emit_progress(
+                f"coding attempt {attempt}/{max_attempts} finished (exit={result.exit_code}, duration={result.duration_s}s)"
+            )
             self._log(state, "coding_attempt", {"attempt": attempt, "driver": driver.name, "exit_code": result.exit_code})
 
             # L2 enforcement: protected paths relative to contract_commit.
@@ -1035,6 +1107,7 @@ class Orchestrator:
             return self._escalate(state, "deliver_failed", f"delivery failed: {exc}", worktree_for_summary=worktree)
         state.delivery_ref = delivery
         state.status = "delivered"
+        self._emit_progress(f"delivered ({self.config.deliver}): {delivery}")
         self._log(state, "delivered", {"ref": delivery, "mode": self.config.deliver})
         self.store.save_state(state)
         if not keep_workspaces:
