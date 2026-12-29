@@ -9,8 +9,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from bpack.corpus import Trace
-from bpack.http_runner import is_http_boundary
-from bpack.kafka_runner import is_kafka_boundary
+from bpack.runner import is_python_runner, upstream_protocols
 
 COMMAND_ARG_NAMES = {"cmd", "command", "action", "subcommand"}
 _HTTP_DECORATOR_METHODS = frozenset({"get", "post", "put", "patch", "delete", "options", "head"})
@@ -44,25 +43,47 @@ def _normalize_kafka_op(operation: str) -> str:
     return text
 
 
-def declared_commands(boundary: dict) -> set[str]:
-    commands: set[str] = set()
+def declared_operations_by_protocol(
+    boundary: dict,
+    runner_config: dict | None = None,
+) -> dict[str, set[str]]:
+    """Return declared upstream operations grouped by protocol."""
+    filter_proto = (
+        str(runner_config["protocol"]).strip().lower()
+        if isinstance(runner_config, dict) and runner_config.get("protocol")
+        else None
+    )
+    by_proto: dict[str, set[str]] = {}
     for face in (boundary.get("faces") or {}).get("upstream") or []:
-        proto = str(face.get("protocol") or "").lower() if isinstance(face, dict) else ""
-        is_http = proto == "http"
-        is_kafka = proto == "kafka"
+        if not isinstance(face, dict):
+            continue
+        proto = str(face.get("protocol") or "").strip().lower()
+        if filter_proto and proto != filter_proto:
+            continue
+        ops = by_proto.setdefault(proto, set())
         for operation in face.get("operations") or []:
-            if is_http:
+            if proto == "http":
                 normalized = _normalize_http_op(str(operation))
                 if normalized:
-                    commands.add(normalized)
-            elif is_kafka:
+                    ops.add(normalized)
+            elif proto == "kafka":
                 normalized = _normalize_kafka_op(str(operation))
                 if normalized:
-                    commands.add(normalized)
+                    ops.add(normalized)
             else:
                 token = str(operation).strip().split(" ")[0].strip("[](),")
                 if token:
-                    commands.add(token)
+                    ops.add(token)
+    return by_proto
+
+
+def declared_commands(
+    boundary: dict,
+    runner_config: dict | None = None,
+) -> set[str]:
+    commands: set[str] = set()
+    for ops in declared_operations_by_protocol(boundary, runner_config).values():
+        commands.update(ops)
     return commands
 
 
@@ -315,17 +336,69 @@ def _trace_http_requests(traces: list[Trace]) -> list[tuple[str, str]]:
     return observed
 
 
+def collect_implementation_operations(
+    source_path: str | Path,
+    boundary: dict,
+    *,
+    interpreter=None,
+    runner_config: dict | None = None,
+    declared_cli_commands: list[str] | set[str] | None = None,
+    declared_routes: list[str] | set[str] | None = None,
+    declared_topics: list[str] | set[str] | None = None,
+) -> set[str]:
+    """Collect implemented operations across every active upstream protocol."""
+    protocols = upstream_protocols(boundary, runner_config) or ["cli"]
+    py_runner = is_python_runner(source_path, interpreter)
+    actual: set[str] = set()
+    for proto in protocols:
+        if proto == "kafka":
+            if declared_topics is not None:
+                actual.update(str(t) for t in declared_topics)
+            elif py_runner:
+                actual.update(scan_kafka_topics_file(source_path))
+            else:
+                raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
+        elif proto == "http":
+            if declared_routes is not None:
+                actual.update(_normalize_http_op(str(r)) for r in declared_routes)
+            elif py_runner:
+                actual.update(scan_http_routes_file(source_path))
+            else:
+                raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
+        elif proto == "cli":
+            if declared_cli_commands is not None:
+                actual.update(str(c) for c in declared_cli_commands)
+            elif py_runner:
+                actual.update(scan_cli_commands_file(source_path))
+            else:
+                raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
+        else:
+            if declared_cli_commands is not None:
+                actual.update(str(c) for c in declared_cli_commands)
+            elif py_runner:
+                actual.update(scan_cli_commands_file(source_path))
+            else:
+                raise ValueError(
+                    f"non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml for protocol {proto!r}"
+                )
+    return actual
+
+
 def reconcile(
     boundary: dict,
     pack: dict,
     traces: list[Trace],
     *,
     actual_commands: set[str] | None = None,
+    runner_config: dict | None = None,
 ) -> Reconciliation:
     result = Reconciliation()
     expected_boundary = boundary_id(boundary)
 
-    declared = declared_commands(boundary)
+    declared_by_proto = declared_operations_by_protocol(boundary, runner_config)
+    declared: set[str] = set()
+    for ops in declared_by_proto.values():
+        declared.update(ops)
     if actual_commands is not None:
         exclusions = command_exclusions(boundary)
         for command in sorted(declared):
@@ -351,9 +424,10 @@ def reconcile(
             else:
                 result.errors.append(f"implementation command {command!r} is not declared")
 
-    if is_http_boundary(boundary):
+    http_ops = declared_by_proto.get("http", set())
+    if http_ops:
         seen_requests = _trace_http_requests(traces)
-        for operation in sorted(declared):
+        for operation in sorted(http_ops):
             parsed = _http_op_pattern(operation)
             if parsed is None:
                 continue
@@ -364,9 +438,10 @@ def reconcile(
             ):
                 result.errors.append(f"declared HTTP operation {operation!r} has no corpus trace")
 
-    if is_kafka_boundary(boundary):
+    kafka_topics = declared_by_proto.get("kafka", set())
+    if kafka_topics:
         seen_topics = _trace_kafka_topics(traces)
-        for topic in sorted(declared):
+        for topic in sorted(kafka_topics):
             if topic not in seen_topics:
                 result.errors.append(f"declared Kafka topic {topic!r} has no corpus trace")
 

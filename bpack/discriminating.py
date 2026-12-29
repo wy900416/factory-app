@@ -7,9 +7,7 @@ from pathlib import Path
 
 from bpack.compare import ComparatorError, compare, resolve, validate_comparator
 from bpack.corpus import load_corpus
-from bpack.http_runner import is_http_boundary
-from bpack.kafka_runner import is_kafka_boundary
-from bpack.runner import RunnerError, run_traces
+from bpack.runner import RunnerError, resolve_trace_protocol, run_traces
 
 _CLI_STUBS: dict[str, str] = {
     "empty_success": "import sys\nsys.exit(0)\n",
@@ -79,47 +77,67 @@ def verify_discriminating(
     for trace in traces:
         by_behavior.setdefault(trace.behavior, []).append(trace)
 
-    if is_kafka_boundary(boundary, runner_config):
-        stubs = _KAFKA_STUBS
-    elif is_http_boundary(boundary, runner_config):
-        stubs = _HTTP_STUBS
-    else:
-        stubs = _CLI_STUBS
+    stubs_by_proto: dict[str, dict[str, str]] = {
+        "cli": _CLI_STUBS,
+        "http": _HTTP_STUBS,
+        "kafka": _KAFKA_STUBS,
+    }
     comparators = list(boundary.get("comparators") or [])
     errors: list[str] = []
 
+    traces_by_proto: dict[str, list] = {}
+    for trace in traces:
+        proto = resolve_trace_protocol(trace, boundary, runner_config)
+        traces_by_proto.setdefault(proto, []).append(trace)
+
+    # Check every behavior that has traces (and flag behaviors with no traces).
+    behavior_ids = [
+        str(behavior.get("id") or "")
+        for behavior in pack.get("behaviors") or []
+        if str(behavior.get("id") or "")
+    ]
+    for bid in behavior_ids:
+        if not by_behavior.get(bid):
+            errors.append(f"{bid}: no public traces to kill trivial stubs")
+
     with tempfile.TemporaryDirectory(prefix="bp-disc-") as tmp:
         tmp_dir = Path(tmp)
-        for stub_name, code in stubs.items():
-            stub_path = tmp_dir / f"{stub_name}.py"
-            stub_path.write_text(code, encoding="utf-8", newline="\n")
-            try:
-                actuals = run_traces(
-                    stub_path,
-                    traces,
-                    root,
-                    boundary=boundary,
-                    runner_config=runner_config,
-                )
-            except RunnerError:
+        for proto, proto_traces in traces_by_proto.items():
+            stubs = stubs_by_proto.get(proto)
+            if not stubs:
                 continue
+            proto_cfg = dict(runner_config or {})
+            proto_cfg["protocol"] = proto
+            proto_by_behavior: dict[str, list] = {}
+            for trace in proto_traces:
+                proto_by_behavior.setdefault(trace.behavior, []).append(trace)
 
-            for behavior in pack.get("behaviors") or []:
-                bid = str(behavior.get("id") or "")
-                if not bid:
-                    continue
-                beh_traces = by_behavior.get(bid, [])
-                if not beh_traces:
-                    errors.append(f"{bid}: no public traces to kill trivial stub {stub_name!r}")
-                    continue
-                killed = any(
-                    _trace_kills_stub(trace.outbound, actuals[trace.id], comparators)
-                    for trace in beh_traces
-                    if trace.id in actuals
-                )
-                if not killed:
-                    errors.append(
-                        f"{bid}: public trace(s) fail to kill trivial stub {stub_name!r}; "
-                        "add a discriminating trace"
+            for stub_name, code in stubs.items():
+                stub_path = tmp_dir / f"{stub_name}.py"
+                stub_path.write_text(code, encoding="utf-8", newline="\n")
+                try:
+                    actuals = run_traces(
+                        stub_path,
+                        proto_traces,
+                        root,
+                        boundary=boundary,
+                        runner_config=proto_cfg,
                     )
+                except RunnerError:
+                    continue
+
+                for bid in behavior_ids:
+                    beh_traces = proto_by_behavior.get(bid)
+                    if not beh_traces:
+                        continue
+                    killed = any(
+                        _trace_kills_stub(trace.outbound, actuals[trace.id], comparators)
+                        for trace in beh_traces
+                        if trace.id in actuals
+                    )
+                    if not killed:
+                        errors.append(
+                            f"{bid}: public trace(s) fail to kill trivial stub {stub_name!r}; "
+                            "add a discriminating trace"
+                        )
     return errors

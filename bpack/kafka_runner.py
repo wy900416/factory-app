@@ -31,8 +31,8 @@ def is_kafka_boundary(
     boundary: dict | None,
     runner_config: dict | None = None,
 ) -> bool:
-    if isinstance(runner_config, dict) and str(runner_config.get("protocol") or "").lower() == "kafka":
-        return True
+    if isinstance(runner_config, dict) and runner_config.get("protocol"):
+        return str(runner_config["protocol"]).strip().lower() == "kafka"
     if not isinstance(boundary, dict):
         return False
     upstream = (boundary.get("faces") or {}).get("upstream") or []

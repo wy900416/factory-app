@@ -238,6 +238,68 @@ def run_cli(
     return actuals
 
 
+def upstream_protocols(
+    boundary: dict | None,
+    runner_config: dict | None = None,
+) -> list[str]:
+    """Return ordered unique upstream protocols for a boundary/runner_config."""
+    if isinstance(runner_config, dict) and runner_config.get("protocol"):
+        return [str(runner_config["protocol"]).strip().lower()]
+    if not isinstance(boundary, dict):
+        return []
+    seen: list[str] = []
+    for face in (boundary.get("faces") or {}).get("upstream") or []:
+        if not isinstance(face, dict):
+            continue
+        proto = str(face.get("protocol") or "").strip().lower()
+        if proto and proto not in seen:
+            seen.append(proto)
+    return seen
+
+
+def infer_inbound_protocol(inbound: object) -> str | None:
+    """Infer the upstream protocol from a trace's `inbound` payload shape."""
+    if not isinstance(inbound, dict):
+        return None
+    explicit = inbound.get("protocol")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    if "topic" in inbound or "messages" in inbound:
+        return "kafka"
+    if "requests" in inbound or ("method" in inbound and "path" in inbound):
+        return "http"
+    if "argv" in inbound:
+        return "cli"
+    return None
+
+
+def resolve_trace_protocol(
+    trace: Trace,
+    boundary: dict | None = None,
+    runner_config: dict | None = None,
+) -> str:
+    """Resolve the execution protocol for a single trace (supports multi-protocol boundaries)."""
+    if isinstance(runner_config, dict) and runner_config.get("protocol"):
+        return str(runner_config["protocol"]).strip().lower()
+    protos = upstream_protocols(boundary)
+    if len(protos) == 1:
+        return protos[0]
+    inferred = infer_inbound_protocol(trace.inbound)
+    if len(protos) > 1:
+        if inferred is None:
+            raise RunnerError(
+                f"trace {trace.id}: cannot determine protocol for multi-protocol boundary "
+                f"({', '.join(protos)}); set inbound shape or runner.yaml `protocol`"
+            )
+        if inferred not in protos:
+            raise RunnerError(
+                f"trace {trace.id}: inferred protocol {inferred!r} is not declared in "
+                f"boundary.faces.upstream ({', '.join(protos)})"
+            )
+        return inferred
+    return inferred or "cli"
+
+
 def run_traces(
     source: str | Path,
     traces,
@@ -250,40 +312,55 @@ def run_traces(
     verify_state: bool = True,
     runner_config: dict | None = None,
 ) -> dict[str, dict]:
-    from bpack.http_runner import is_http_boundary, run_http
-    from bpack.kafka_runner import is_kafka_boundary, run_kafka
+    from bpack.http_runner import run_http
+    from bpack.kafka_runner import run_kafka
 
-    if is_kafka_boundary(boundary, runner_config):
-        return run_kafka(
-            source,
-            traces,
-            root,
-            boundary=boundary,
-            command_prefix=command_prefix,
-            timeout=timeout,
-            env=env,
-            verify_state=verify_state,
-            runner_config=runner_config,
-        )
-    if is_http_boundary(boundary, runner_config):
-        return run_http(
-            source,
-            traces,
-            root,
-            boundary=boundary,
-            command_prefix=command_prefix,
-            timeout=timeout,
-            env=env,
-            verify_state=verify_state,
-            runner_config=runner_config,
-        )
-    return run_cli(
-        source,
-        traces,
-        root,
-        boundary=boundary,
-        command_prefix=command_prefix,
-        timeout=timeout,
-        env=env,
-        verify_state=verify_state,
-    )
+    trace_list = list(traces)
+    if not trace_list:
+        return {}
+
+    groups: dict[str, list[Trace]] = {}
+    for trace in trace_list:
+        proto = resolve_trace_protocol(trace, boundary, runner_config)
+        groups.setdefault(proto, []).append(trace)
+
+    actuals: dict[str, dict] = {}
+    for proto, group in groups.items():
+        if proto == "kafka":
+            actuals.update(run_kafka(
+                source,
+                group,
+                root,
+                boundary=boundary,
+                command_prefix=command_prefix,
+                timeout=timeout,
+                env=env,
+                verify_state=verify_state,
+                runner_config=runner_config,
+            ))
+        elif proto == "http":
+            actuals.update(run_http(
+                source,
+                group,
+                root,
+                boundary=boundary,
+                command_prefix=command_prefix,
+                timeout=timeout,
+                env=env,
+                verify_state=verify_state,
+                runner_config=runner_config,
+            ))
+        elif proto == "cli":
+            actuals.update(run_cli(
+                source,
+                group,
+                root,
+                boundary=boundary,
+                command_prefix=command_prefix,
+                timeout=timeout,
+                env=env,
+                verify_state=verify_state,
+            ))
+        else:
+            raise RunnerError(f"unsupported upstream protocol: {proto!r}")
+    return actuals

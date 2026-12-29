@@ -10,8 +10,8 @@ from pathlib import Path
 
 from bpack.compare import Difference, compare
 from bpack.frozen import Suite, run_suite, slug
-from bpack.http_runner import is_http_boundary
 from bpack.replay import http_downstream_faces
+from bpack.runner import upstream_protocols
 from bpack.state import inside_stores
 from bpack.validate import boundary_id
 
@@ -30,7 +30,7 @@ def build_regen_prompt(boundary: dict, pack: dict, corpus_path: str) -> str:
     outcomes = list((boundary.get("outcomes") or {}).keys())
     env = boundary.get("env") or {}
     suite = slug(pack["pack"], pack["version"])
-    http_seam = is_http_boundary(boundary)
+    protocols = upstream_protocols(boundary) or ["cli"]
     mutable_stores = inside_stores(boundary)
     downstream_faces = http_downstream_faces(boundary)
 
@@ -40,7 +40,7 @@ def build_regen_prompt(boundary: dict, pack: dict, corpus_path: str) -> str:
         "Work strictly from the boundary, behaviors, and corpus below without reading any existing implementation.",
         "",
         f"- boundary: `{boundary_id(boundary)}`",
-        f"- upstream protocol: `{'http' if http_seam else 'cli'}`",
+        f"- upstream protocol: {', '.join(f'`{p}`' for p in protocols)}",
         f"- upstream operations: {', '.join(f'`{c}`' for c in commands)}",
         f"- user observables: {', '.join(f'`{o}`' for o in observables)}",
         f"- outcome classes: {', '.join(f'`{o}`' for o in outcomes)}",

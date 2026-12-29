@@ -27,13 +27,10 @@ from bpack.corpus import load_corpus
 from bpack.discriminating import verify_discriminating
 from bpack.frozen import audit_suite_change, generate, load_suite, run_suite, strip_holdout_traces
 from bpack.gate import run_gate
-from bpack.http_runner import is_http_boundary
-from bpack.kafka_runner import is_kafka_boundary
 from bpack.protect import report as protection_report
+from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
-from bpack.reconcile import scan_cli_commands_file, scan_http_routes_file, scan_kafka_topics_file
 from bpack.regen import build_regen_prompt, compare_implementations
-from bpack.runner import is_python_runner
 from bpack.validate import load_yaml, validate
 
 
@@ -207,26 +204,23 @@ def cmd_reconcile(args) -> int:
     boundary = contract.boundary
     pack = contract.pack
     traces = load_corpus(contract.corpus_path, boundary=boundary, pack=pack, check_paths=True, root=run_root)
-    declared_impl = (
-        contract.implementation_topics
-        if contract.implementation_topics is not None
-        else (
-            contract.implementation_routes
-            if contract.implementation_routes is not None
-            else contract.implementation_commands
-        )
+    runner_cfg = contract.runner_config()
+    actual_commands = collect_implementation_operations(
+        source_path,
+        boundary,
+        interpreter=contract.interpreter,
+        runner_config=runner_cfg or None,
+        declared_cli_commands=contract.implementation_commands,
+        declared_routes=contract.implementation_routes,
+        declared_topics=contract.implementation_topics,
     )
-    if declared_impl is not None:
-        actual_commands = set(declared_impl)
-    elif not is_python_runner(source_path, contract.interpreter):
-        raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
-    elif is_kafka_boundary(boundary, contract.runner_config()):
-        actual_commands = scan_kafka_topics_file(source_path)
-    elif is_http_boundary(boundary, contract.runner_config()):
-        actual_commands = scan_http_routes_file(source_path)
-    else:
-        actual_commands = scan_cli_commands_file(source_path)
-    rec = run_reconcile(boundary, pack, traces, actual_commands=actual_commands)
+    rec = run_reconcile(
+        boundary,
+        pack,
+        traces,
+        actual_commands=actual_commands,
+        runner_config=runner_cfg or None,
+    )
     for w in rec.warnings:
         print(f"warning: {w}")
     for e in rec.errors:
