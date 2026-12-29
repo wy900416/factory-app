@@ -118,6 +118,7 @@ class DriverTests(unittest.TestCase):
         cmd_line = next(m for m in messages if m.startswith("[copilot-headless] command:"))
         self.assertIn("<prompt:18 chars>", cmd_line)
         self.assertNotIn("secret-prompt-text", cmd_line)
+        self.assertIn("[copilot-headless] prompt (18 chars):\nsecret-prompt-text", joined)
         self.assertIn("env_keys:", joined)
         self.assertIn("[copilot-headless] stdout (tail):", joined)
         transcript = t_path.read_text(encoding="utf-8")

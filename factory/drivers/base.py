@@ -184,6 +184,8 @@ def run_subprocess_driver(
         task.on_progress(
             f"[{driver_name}] sandbox: {task.tool_policy.sandbox} | env_keys: {env_keys}"
         )
+        if task.prompt:
+            task.on_progress(f"[{driver_name}] prompt ({len(task.prompt)} chars):\n{task.prompt}")
 
     started = time.monotonic()
     exit_code = 1
