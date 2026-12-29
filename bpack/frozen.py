@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 
 from bpack.classify import Change
-from bpack.compare import Difference, compare
+from bpack.compare import Difference, behavior_comparators_map, compare
 from bpack.corpus import CorpusError, Trace, load_corpus, select_traces
 from bpack.runner import run_traces
 from bpack.validate import boundary_id, validate
@@ -594,10 +594,12 @@ def run_suite(
             runner_config=runner_config,
         )
     comparators = suite.boundary["comparators"]
+    beh_comps = behavior_comparators_map(suite.boundary, suite.pack)
     failures: list[Failure] = []
     for case in cases:
         trace = by_id[case.trace]
-        differences = tuple(compare(trace.outbound, actuals[trace.id], comparators))
+        active_comps = beh_comps.get(case.behavior, comparators)
+        differences = tuple(compare(trace.outbound, actuals[trace.id], active_comps))
         if differences:
             failures.append(Failure(case.trace, case.behavior, differences))
     return RunResult(

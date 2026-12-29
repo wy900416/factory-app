@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from bpack.compare import ComparatorError, compare, resolve, validate_comparator
+from bpack.compare import ComparatorError, behavior_comparators_map, compare, resolve, validate_comparator
 from bpack.corpus import load_corpus
 from bpack.runner import RunnerError, resolve_trace_protocol, run_traces
 
@@ -83,6 +83,7 @@ def verify_discriminating(
         "kafka": _KAFKA_STUBS,
     }
     comparators = list(boundary.get("comparators") or [])
+    beh_comps = behavior_comparators_map(boundary, pack)
     errors: list[str] = []
 
     traces_by_proto: dict[str, list] = {}
@@ -130,8 +131,9 @@ def verify_discriminating(
                     beh_traces = proto_by_behavior.get(bid)
                     if not beh_traces:
                         continue
+                    active_comps = beh_comps.get(bid, comparators)
                     killed = any(
-                        _trace_kills_stub(trace.outbound, actuals[trace.id], comparators)
+                        _trace_kills_stub(trace.outbound, actuals[trace.id], active_comps)
                         for trace in beh_traces
                         if trace.id in actuals
                     )

@@ -154,3 +154,61 @@ def summarize_contract_check(report: ContractCheckReport, *, max_bytes: int = 61
             lines.append(f"- [{fid}:{issue.get('level', 'error')}] {issue.get('message', '')}")
     lines += ["", "Fix every reported contract issue without loosening comparators."]
     return _truncate_utf8("\n".join(lines).rstrip() + "\n", max_bytes=max_bytes)
+
+
+def summarize_adopt_replay_failure(
+    stage: str,
+    *,
+    check_report: CheckReport | None = None,
+    errors: Sequence[str] = (),
+    max_bytes: int = 6144,
+    repeat_count: int = 0,
+) -> FeedbackBundle:
+    """Build compact repair feedback when an ADOPT baseline replay check fails."""
+    lines = [f"## Baseline Verification Failed ({stage})", ""]
+    if repeat_count >= 2:
+        lines += [
+            "> **Note:** The exact same baseline verification failure repeated in consecutive attempts. "
+            "Inspect the actual baseline implementation behavior and runner configuration carefully.",
+            "",
+        ]
+    sig_parts: list[str] = [stage]
+    if check_report is not None:
+        trace_lines = _format_trace_diffs(check_report)
+        if trace_lines:
+            lines.append("Your contract passed schema validation, but live replay against the baseline failed:")
+            lines.extend(trace_lines)
+            for res in check_report.results:
+                if res.get("class") in ("regression", "ambiguity"):
+                    diffs = res.get("differences") or []
+                    first_path = diffs[0].get("path", "") if diffs else ""
+                    sig_parts.append(f"{res.get('trace', '?')}:{res.get('class', '')}:{first_path}")
+        else:
+            lines.append("Baseline replay reported a non-zero exit code without diff details.")
+        lines += [
+            "",
+            "Either update `corpus.jsonl` expected `outbound` / `runner.yaml` to match the real baseline behavior, "
+            "or record a confirmed legacy defect in `ledger/known-deviations.yaml`.",
+        ]
+    else:
+        for err in list(errors)[:15]:
+            compact = _compact_value(err, limit=300)
+            lines.append(f"- {compact}")
+            sig_parts.append(compact)
+        if len(errors) > 15:
+            lines.append(f"- ... and {len(errors) - 15} more error(s)")
+        if stage == "reconcile":
+            lines += [
+                "",
+                "Ensure every declared upstream operation (`commands` / `routes` / `topics`), outcome, behavior, and store "
+                "matches the real implementation and has corpus coverage.",
+            ]
+        elif stage == "discriminating":
+            lines += [
+                "",
+                "Strengthen the public traces for the failing behavior(s) so they kill the listed trivial stub(s).",
+            ]
+
+    signature = hashlib.sha256("|".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]
+    text = _truncate_utf8("\n".join(lines).rstrip() + "\n", max_bytes=max_bytes)
+    return FeedbackBundle(text=text, signature=signature, failed_checks=(stage,))

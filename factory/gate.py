@@ -130,6 +130,29 @@ class CheckReport:
 
 
 @dataclass(frozen=True)
+class ReconcileReport:
+    ok: bool
+    traces: int
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    raw: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.raw
+
+
+@dataclass(frozen=True)
+class DiscriminatingReport:
+    ok: bool
+    feature: str
+    errors: tuple[str, ...]
+    raw: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.raw
+
+
+@dataclass(frozen=True)
 class ProtectReport:
     ok: bool
     errors: tuple[str, ...]
@@ -359,6 +382,35 @@ class GateRunner:
         if proc.returncode not in (0, 1):
             raise GateExecutionError(f"bp check failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return CheckReport(ok=proc.returncode == 0, exit_code=proc.returncode, raw=self._parse_json(proc, "bp check"))
+
+    def reconcile(self, root: str | Path, *, feature: str, timeout_s: int = 120) -> ReconcileReport:
+        argv = ["reconcile", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
+        proc = self._run_bp(argv, timeout_s=timeout_s)
+        if proc.returncode not in (0, 1):
+            raise GateExecutionError(f"bp reconcile failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        data = self._parse_json(proc, "bp reconcile")
+        return ReconcileReport(
+            ok=bool(data.get("ok", proc.returncode == 0)),
+            traces=int(data.get("traces") or 0),
+            errors=tuple(str(i) for i in (data.get("errors") or ())),
+            warnings=tuple(str(i) for i in (data.get("warnings") or ())),
+            raw=data,
+        )
+
+    def check_discriminating(self, root: str | Path, *, feature: str, timeout_s: int = 300) -> DiscriminatingReport:
+        argv = ["check-discriminating", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
+        proc = self._run_bp(argv, timeout_s=timeout_s)
+        if proc.returncode not in (0, 1):
+            raise GateExecutionError(
+                f"bp check-discriminating failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+        data = self._parse_json(proc, "bp check-discriminating")
+        return DiscriminatingReport(
+            ok=bool(data.get("ok", proc.returncode == 0)),
+            feature=str(data.get("feature") or feature),
+            errors=tuple(str(i) for i in (data.get("errors") or ())),
+            raw=data,
+        )
 
     def protect(
         self,

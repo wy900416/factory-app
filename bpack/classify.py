@@ -442,6 +442,7 @@ def classify(
     actuals: Mapping[str, dict],
     comparators: Sequence[dict],
     *,
+    behavior_comparators: Mapping[str, Sequence[dict]] | None = None,
     change: Change | None = None,
     divergences: Mapping[str, Sequence[Difference]] | None = None,
     known_deviations: Sequence[dict] = (),
@@ -489,7 +490,12 @@ def classify(
     results: list[TraceResult] = []
 
     for trace in traces:
-        differences = tuple(compare(trace.outbound, actuals[trace.id], list(comparators)))
+        active_comparators = (
+            list(behavior_comparators[trace.behavior])
+            if behavior_comparators is not None and trace.behavior in behavior_comparators
+            else list(comparators)
+        )
+        differences = tuple(compare(trace.outbound, actuals[trace.id], active_comparators))
         divergence = tuple(divergences.get(trace.id, ()))
 
         if divergence:

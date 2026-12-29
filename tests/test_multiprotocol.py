@@ -378,5 +378,152 @@ class TestMultiProtocolExecutionAndReconcile(unittest.TestCase):
             self.assertTrue(rep.ok, [(c.name, c.detail, c.errors) for c in rep.checks if not c.ok])
 
 
+class TestBehaviorComparatorsSchemasAndAdoptReplay(unittest.TestCase):
+    def test_behavior_specific_comparators_in_mixed_cli_http_corpus(self) -> None:
+        from bpack.check import evaluate_check
+        from bpack.frozen import generate, load_suite, run_suite
+
+        boundary = _multi_boundary(protocols=("cli", "http"))
+        pack = {
+            "pack": "multi/mixed",
+            "version": 1,
+            "boundary": "multi@1",
+            "owner": "team",
+            "updated_at": "2026-01-01",
+            "behaviors": [
+                {
+                    "id": "BEH-CLI", "title": "cli hello", "requirements": ["FR-1"],
+                    "given": "cli", "when": "hello", "then": "prints hello",
+                    "examples": ["TR-CLI"], "comparators": ["exit_code", "stdout"], "since": 1,
+                },
+                {
+                    "id": "BEH-HTTP", "title": "http ping", "requirements": ["FR-2"],
+                    "given": "http", "when": "GET /ping", "then": "returns 200",
+                    "examples": ["TR-HTTP"], "comparators": ["response.status"], "since": 1,
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "app.py"
+            app.write_text(_MULTI_CLI_HTTP_APP, encoding="utf-8")
+            corpus = root / "corpus.jsonl"
+            corpus.write_text(
+                "\n".join([
+                    json.dumps({
+                        "id": "TR-CLI", "behavior": "BEH-CLI", "boundary": "multi@1", "outcome": "ok",
+                        "inbound": {"argv": ["hello"]}, "state": {"paths": []}, "env": {"clock": "fixed"},
+                        "outbound": {"exit_code": 0, "stdout": "hello\n", "stderr": ""}, "source": "hand",
+                    }),
+                    json.dumps({
+                        "id": "TR-HTTP", "behavior": "BEH-HTTP", "boundary": "multi@1", "outcome": "ok",
+                        "inbound": {"method": "GET", "path": "/ping"}, "state": {"paths": []}, "env": {"clock": "fixed"},
+                        "outbound": {"response": {"status": 200, "body": "{\"ok\": true}"}}, "source": "hand",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # evaluate_check projects comparators per behavior (no missing-path crash).
+            outcome = evaluate_check(boundary, pack, corpus, source=app, root=root)
+            self.assertEqual(outcome.report.exit_code, 0, outcome.report.to_markdown())
+
+            # Frozen suite execution also projects comparators per behavior.
+            suite_dir = root / "tests/frozen/multi.mixed@1"
+            generate(boundary, pack, corpus, suite_dir, root=root)
+            res = run_suite(load_suite(suite_dir), app, root=root)
+            self.assertTrue(res.ok(), res.failures)
+
+    def test_protocol_io_schema_and_comparator_preflight_in_load_corpus(self) -> None:
+        from bpack.corpus import CorpusError, load_corpus
+
+        http_b = _multi_boundary(protocols=("http",))
+        http_b["comparators"] = [{"path": "response.status", "mode": "exact"}]
+        http_p = {
+            "pack": "multi/http", "version": 1, "boundary": "multi@1", "owner": "t", "updated_at": "2026-01-01",
+            "behaviors": [{
+                "id": "B1", "title": "ping", "given": "g", "when": "w", "then": "t",
+                "examples": ["TR-1"], "comparators": ["response.status"], "since": 1,
+            }],
+        }
+        bad_http = json.dumps({
+            "id": "TR-1", "behavior": "B1", "boundary": "multi@1", "outcome": "ok",
+            "inbound": {"method": "GET", "path": "/ping"}, "state": {"paths": []}, "env": {"clock": "fixed"},
+            "outbound": {"status": 200}, "source": "hand",
+        }) + "\n"
+        with self.assertRaises(CorpusError) as ctx:
+            load_corpus("corpus.jsonl", boundary=http_b, pack=http_p, text=bad_http)
+        joined = "\n".join(ctx.exception.errors)
+        self.assertIn("outbound.response.status", joined)
+
+        kafka_b = _multi_boundary(protocols=("kafka",))
+        kafka_b["comparators"] = [{"path": "produced", "mode": "exact"}]
+        kafka_p = {
+            "pack": "multi/kafka", "version": 1, "boundary": "multi@1", "owner": "t", "updated_at": "2026-01-01",
+            "behaviors": [{
+                "id": "B1", "title": "k", "given": "g", "when": "w", "then": "t",
+                "examples": ["TR-1"], "comparators": ["produced"], "since": 1,
+            }],
+        }
+        bad_kafka = json.dumps({
+            "id": "TR-1", "behavior": "B1", "boundary": "multi@1", "outcome": "ok",
+            "inbound": {"topic": "orders.created", "value": {}}, "state": {"paths": []}, "env": {"clock": "fixed"},
+            "outbound": {"messages": []}, "source": "hand",
+        }) + "\n"
+        with self.assertRaises(CorpusError) as ctx_k:
+            load_corpus("corpus.jsonl", boundary=kafka_b, pack=kafka_p, text=bad_kafka)
+        self.assertIn("produced", "\n".join(ctx_k.exception.errors))
+
+    def test_prompts_document_complete_protocol_schemas(self) -> None:
+        from bpack.contracts import build_contract_prompt
+
+        for prompt in (build_discover_prompt("001-multi", "app.py"), build_contract_prompt("001-multi")):
+            self.assertIn("outbound.responses", prompt)
+            self.assertIn("committed_offsets", prompt)
+            self.assertIn("ledger/known-deviations.yaml", prompt)
+
+    def test_adopt_replays_baseline_and_feeds_mismatch_back_to_ai(self) -> None:
+        from factory.config import BudgetsConfig, FactoryConfig, PolicyConfig
+        from factory.drivers.mock import CallbackDriver
+        from factory.orchestrator import Orchestrator
+        from tests.helpers import TempWorkspace, init_git_repo, write_sample_contract
+
+        tw = TempWorkspace()
+        try:
+            repo = init_git_repo(tw.tmp / "repo")
+            seen_prompts: list[str] = []
+
+            def contract_fn(task):
+                seen_prompts.append(task.prompt)
+                fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
+                write_sample_contract(task.workdir, fid, change_id="CHG-1", change_status="proposed")
+                if len(seen_prompts) == 1:
+                    # Schema-valid contract, but wrong expected stdout!
+                    corpus_path = task.workdir / "specs" / fid / "corpus.jsonl"
+                    rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                    rows[0]["outbound"]["stdout"] = "WRONG\n"
+                    corpus_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                return 0, "wrote contract"
+
+            cfg = FactoryConfig(
+                owner="tony",
+                bp_home=None,
+                deliver="local-commit",
+                budgets=BudgetsConfig(contract_attempts=3, coding_attempts=3, stuck_repeat_limit=3),
+                policy=PolicyConfig(verify_discriminating=True),
+            )
+            orch = Orchestrator(
+                repo, cfg, contract_driver=CallbackDriver(contract_fn, name="mock-contract"),
+            )
+            state = orch.run_adopt(source="src/app.py")
+            self.assertEqual(state.status, "waiting_human", state.last_error)
+            self.assertEqual(state.escalation_reason, "chg_approval")
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("Baseline Verification Failed (check)", seen_prompts[1])
+            self.assertIn("WRONG", seen_prompts[1])
+        finally:
+            tw.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from bpack.compare import ComparatorError, comparators_for_behavior, resolve, validate_comparator
+
 REQUIRED_FIELDS = (
     "id",
     "behavior",
@@ -187,6 +189,186 @@ def _check_downstream(raw: dict, boundary: dict, where: str) -> list[str]:
     return errors
 
 
+def _infer_protocol_for_validation(
+    inbound: dict,
+    boundary: dict,
+    runner_config: dict | None = None,
+) -> str | None:
+    if isinstance(runner_config, dict) and runner_config.get("protocol"):
+        return str(runner_config["protocol"]).strip().lower()
+    protos: list[str] = []
+    for face in (boundary.get("faces") or {}).get("upstream") or []:
+        if isinstance(face, dict):
+            p = str(face.get("protocol") or "").strip().lower()
+            if p and p not in protos:
+                protos.append(p)
+    if len(protos) == 1:
+        return protos[0]
+    explicit = inbound.get("protocol")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    if "topic" in inbound or "messages" in inbound:
+        return "kafka"
+    if "requests" in inbound or ("method" in inbound and "path" in inbound):
+        return "http"
+    if "argv" in inbound:
+        return "cli"
+    return None
+
+
+def _check_http_request(req: object, where: str) -> list[str]:
+    if not isinstance(req, dict):
+        return [f"{where} must be an object"]
+    errs: list[str] = []
+    method = req.get("method")
+    path = req.get("path")
+    if not isinstance(method, str) or not method.strip():
+        errs.append(f"{where}: HTTP request missing non-empty `method`")
+    if not isinstance(path, str) or not path.startswith("/"):
+        errs.append(f"{where}: HTTP request `path` must start with '/'")
+    if "headers" in req and not isinstance(req["headers"], dict):
+        errs.append(f"{where}: HTTP request `headers` must be an object")
+    return errs
+
+
+def _check_http_response(resp: object, where: str) -> list[str]:
+    if not isinstance(resp, dict):
+        return [f"{where} must be an object"]
+    errs: list[str] = []
+    if "status" in resp:
+        st = resp["status"]
+        if not isinstance(st, int) or isinstance(st, bool) or not (100 <= st <= 599):
+            errs.append(f"{where}.status must be an integer between 100 and 599")
+    if "headers" in resp and not isinstance(resp["headers"], dict):
+        errs.append(f"{where}.headers must be an object")
+    if "body" in resp and not isinstance(resp["body"], str):
+        errs.append(f"{where}.body must be a string")
+    return errs
+
+
+def _check_protocol_io(
+    raw: dict,
+    boundary: dict,
+    behavior_comp_paths: set[str],
+    where: str,
+    runner_config: dict | None = None,
+) -> list[str]:
+    inbound = raw["inbound"]
+    outbound = raw["outbound"]
+    proto = _infer_protocol_for_validation(inbound, boundary, runner_config)
+    if proto is None:
+        protos = [
+            str(f.get("protocol") or "").strip().lower()
+            for f in (boundary.get("faces") or {}).get("upstream") or []
+            if isinstance(f, dict) and f.get("protocol")
+        ]
+        if len(set(protos)) > 1:
+            return [
+                f"{where}: cannot infer protocol for multi-protocol boundary ({', '.join(dict.fromkeys(protos))}); "
+                "use `argv` (cli), `method`+`path`/`requests` (http), `topic`/`messages` (kafka), or set `inbound.protocol`"
+            ]
+        return []
+
+    errors: list[str] = []
+    if proto == "cli":
+        argv = inbound.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+            errors.append(f"{where}: CLI inbound.argv must be a non-empty list of strings")
+        if "exit_code" in outbound and (
+            not isinstance(outbound["exit_code"], int) or isinstance(outbound["exit_code"], bool)
+        ):
+            errors.append(f"{where}: CLI outbound.exit_code must be an integer")
+        for key in ("stdout", "stderr"):
+            if key in outbound and not isinstance(outbound[key], str):
+                errors.append(f"{where}: CLI outbound.{key} must be a string")
+    elif proto == "http":
+        if "requests" in inbound:
+            reqs = inbound["requests"]
+            if not isinstance(reqs, list) or not reqs:
+                errors.append(f"{where}: HTTP inbound.requests must be a non-empty list")
+            else:
+                for idx, req in enumerate(reqs):
+                    errors.extend(_check_http_request(req, f"{where}: inbound.requests[{idx}]"))
+                if "responses" in outbound:
+                    resps = outbound["responses"]
+                    if not isinstance(resps, list):
+                        errors.append(f"{where}: HTTP outbound.responses must be a list")
+                    elif len(resps) != len(reqs):
+                        errors.append(
+                            f"{where}: HTTP outbound.responses length ({len(resps)}) "
+                            f"must match inbound.requests length ({len(reqs)})"
+                        )
+                    else:
+                        for idx, resp in enumerate(resps):
+                            errors.extend(_check_http_response(resp, f"{where}: outbound.responses[{idx}]"))
+        else:
+            errors.extend(_check_http_request(inbound, f"{where}: inbound"))
+        if "response" in outbound:
+            errors.extend(_check_http_response(outbound["response"], f"{where}: outbound.response"))
+        elif (
+            any(k in outbound for k in ("status", "body"))
+            and not any(p in behavior_comp_paths for p in ("status", "body"))
+        ):
+            errors.append(
+                f"{where}: HTTP outbound must wrap response fields under `response` "
+                "(e.g. `outbound.response.status`), not top-level `status`/`body`"
+            )
+    elif proto == "kafka":
+        if "messages" in inbound:
+            msgs = inbound["messages"]
+            if not isinstance(msgs, list) or not msgs:
+                errors.append(f"{where}: Kafka inbound.messages must be a non-empty list")
+            else:
+                for idx, msg in enumerate(msgs):
+                    if not isinstance(msg, dict):
+                        errors.append(f"{where}: inbound.messages[{idx}] must be an object")
+                    elif not isinstance(msg.get("topic"), str) or not msg["topic"].strip():
+                        errors.append(f"{where}: inbound.messages[{idx}] missing non-empty `topic`")
+        else:
+            topic = inbound.get("topic")
+            if not isinstance(topic, str) or not topic.strip():
+                errors.append(f"{where}: Kafka inbound must provide non-empty `topic` or `messages`")
+        if "messages" in outbound and "produced" not in outbound and "messages" not in behavior_comp_paths:
+            errors.append(f"{where}: Kafka outbound uses `produced` (list of messages), not `messages`")
+        if "exit_code" in outbound and (
+            not isinstance(outbound["exit_code"], int) or isinstance(outbound["exit_code"], bool)
+        ):
+            errors.append(f"{where}: Kafka outbound.exit_code must be an integer")
+        if "produced" in outbound:
+            prod = outbound["produced"]
+            if not isinstance(prod, list) or not all(isinstance(item, dict) for item in prod):
+                errors.append(f"{where}: Kafka outbound.produced must be a list of objects")
+        if "committed_offsets" in outbound and not isinstance(outbound["committed_offsets"], dict):
+            errors.append(f"{where}: Kafka outbound.committed_offsets must be an object")
+        for key in ("stdout", "stderr"):
+            if key in outbound and not isinstance(outbound[key], str):
+                errors.append(f"{where}: Kafka outbound.{key} must be a string")
+    return errors
+
+
+def _check_outbound_comparators(
+    outbound: dict,
+    comp_specs: list[dict],
+    where: str,
+    behavior_id_str: str,
+) -> list[str]:
+    errors: list[str] = []
+    for spec in comp_specs:
+        try:
+            validate_comparator(spec)
+            value = resolve(outbound, spec["path"])
+        except ComparatorError as exc:
+            errors.append(f"{where}: {behavior_id_str}: {exc}")
+            continue
+        if spec.get("mode") == "normalized" and spec.get("rule") in ("mask-timestamp", "mask-json-field"):
+            if not isinstance(value, str):
+                errors.append(
+                    f"{where}: {behavior_id_str}: comparator {spec['path']!r} ({spec.get('rule')}) "
+                    f"needs a string in outbound, got {type(value).__name__}"
+                )
+    return errors
+
+
 def load_corpus(
     path: str | Path,
     *,
@@ -196,6 +378,7 @@ def load_corpus(
     root: str | Path = ".",
     text: str | None = None,
     subset: bool = False,
+    runner_config: dict | None = None,
 ) -> list[Trace]:
     """Load and validate one JSONL corpus against its boundary and pack."""
     b_id = boundary_id(boundary)
@@ -277,6 +460,21 @@ def load_corpus(
             errors.append(f"{where}: inbound must be an object")
         if not isinstance(raw["outbound"], dict):
             errors.append(f"{where}: outbound must be an object")
+        if isinstance(raw["inbound"], dict) and isinstance(raw["outbound"], dict):
+            beh_doc = behaviors.get(beh)
+            beh_comp_paths: set[str] = set()
+            comp_specs: list[dict] = []
+            if beh_doc is not None:
+                raw_paths = beh_doc.get("comparators")
+                if isinstance(raw_paths, list):
+                    beh_comp_paths = {str(p) for p in raw_paths}
+                try:
+                    comp_specs = comparators_for_behavior(boundary, beh_doc)
+                except ComparatorError:
+                    comp_specs = []
+            errors.extend(_check_protocol_io(raw, boundary, beh_comp_paths, where, runner_config=runner_config))
+            if comp_specs:
+                errors.extend(_check_outbound_comparators(raw["outbound"], comp_specs, where, str(beh)))
         errors.extend(_check_state(raw, boundary, where))
         errors.extend(_check_env(raw, where))
         errors.extend(_check_downstream(raw, boundary, where))

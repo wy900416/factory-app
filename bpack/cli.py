@@ -203,7 +203,14 @@ def cmd_reconcile(args) -> int:
     run_root = _resolve(contract.run_root, root)
     boundary = contract.boundary
     pack = contract.pack
-    traces = load_corpus(contract.corpus_path, boundary=boundary, pack=pack, check_paths=True, root=run_root)
+    traces = load_corpus(
+        contract.corpus_path,
+        boundary=boundary,
+        pack=pack,
+        check_paths=True,
+        root=run_root,
+        runner_config=contract.runner_config() or None,
+    )
     runner_cfg = contract.runner_config()
     actual_commands = collect_implementation_operations(
         source_path,
@@ -221,12 +228,46 @@ def cmd_reconcile(args) -> int:
         actual_commands=actual_commands,
         runner_config=runner_cfg or None,
     )
+    if args.format == "json":
+        print(json.dumps({
+            "ok": rec.ok(),
+            "traces": len(traces),
+            "errors": list(rec.errors),
+            "warnings": list(rec.warnings),
+        }, ensure_ascii=False, indent=2))
+        return 0 if rec.ok() else 1
     for w in rec.warnings:
         print(f"warning: {w}")
     for e in rec.errors:
         print(f"error: {e}", file=sys.stderr)
     print(f"reconciled {len(traces)} trace(s): {len(rec.errors)} error(s), {len(rec.warnings)} warning(s)")
     return 0 if rec.ok() else 1
+
+
+def cmd_check_discriminating(args) -> int:
+    root = _root(args)
+    fdir, contract = _feature_contract(args.feature, root)
+    boundary = load_yaml(contract.boundary_path)
+    pack = load_yaml(contract.path / "behaviors.yaml")
+    run_root = _resolve(contract.run_root, root)
+    disc_errors = verify_discriminating(
+        boundary,
+        pack,
+        contract.corpus_path,
+        root=run_root,
+        runner_config=contract.runner_config() or None,
+    )
+    if args.format == "json":
+        print(json.dumps({
+            "ok": not disc_errors,
+            "feature": fdir.name,
+            "errors": list(disc_errors),
+        }, ensure_ascii=False, indent=2))
+        return 0 if not disc_errors else 1
+    for err in disc_errors:
+        print(f"error: {err}", file=sys.stderr)
+    print(f"discriminating {fdir.name}: {len(disc_errors)} error(s)")
+    return 0 if not disc_errors else 1
 
 
 def cmd_freeze(args) -> int:
@@ -444,7 +485,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--root", default=".")
     p_rec.add_argument("--feature")
     p_rec.add_argument("--source")
+    p_rec.add_argument("--format", choices=["text", "json"], default="text")
     p_rec.set_defaults(func=cmd_reconcile)
+
+    p_disc_chk = sub.add_parser("check-discriminating", help="verify public traces kill trivial stubs")
+    p_disc_chk.add_argument("--root", default=".")
+    p_disc_chk.add_argument("--feature")
+    p_disc_chk.add_argument("--format", choices=["text", "json"], default="text")
+    p_disc_chk.set_defaults(func=cmd_check_discriminating)
 
     p_frz = sub.add_parser("freeze", help="freeze a feature's behavior contract into tests/frozen/")
     p_frz.add_argument("--root", default=".")

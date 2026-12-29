@@ -16,7 +16,7 @@ from bpack.classify import (
     known_deviation_entries,
     load_change,
 )
-from bpack.compare import Difference
+from bpack.compare import Difference, behavior_comparators_map
 from bpack.corpus import CorpusError, Trace, load_corpus, select_traces
 from bpack.runner import run_traces
 
@@ -176,10 +176,12 @@ def evaluate_check(
         behavior_ids=behavior_ids,
         today=check_day,
     )
+    beh_comps = behavior_comparators_map(boundary, pack)
     report = classify(
         traces,
         observations,
         boundary["comparators"],
+        behavior_comparators=beh_comps,
         change=change,
         known_deviations=known,
         pack=f"{pack['pack']}@{pack['version']}",

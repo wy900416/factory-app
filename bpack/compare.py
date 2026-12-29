@@ -205,6 +205,39 @@ def validate_comparator(spec: dict) -> None:
         raise ComparatorError(f"{path}: clock comparator needs `reason` and `owner`")
 
 
+def comparators_for_behavior(boundary: dict, behavior: dict) -> list[dict]:
+    """Return boundary comparator specs selected by `behavior.comparators`."""
+    catalog: dict[str, list[dict]] = {}
+    for spec in boundary.get("comparators") or []:
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str) and spec["path"]:
+            catalog.setdefault(spec["path"], []).append(spec)
+    paths = behavior.get("comparators")
+    if not isinstance(paths, list) or not paths:
+        return list(boundary.get("comparators") or [])
+    selected: list[dict] = []
+    seen_paths: set[str] = set()
+    for raw_path in paths:
+        path = str(raw_path)
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        if path not in catalog:
+            raise ComparatorError(
+                f"{behavior.get('id', '?')}: comparator {path!r} is not declared in the boundary"
+            )
+        selected.extend(catalog[path])
+    return selected
+
+
+def behavior_comparators_map(boundary: dict, pack: dict) -> dict[str, list[dict]]:
+    """Build `{behavior_id: [comparator_spec, ...]}` projected from boundary.comparators."""
+    mapping: dict[str, list[dict]] = {}
+    for beh in pack.get("behaviors") or []:
+        if isinstance(beh, dict) and beh.get("id"):
+            mapping[str(beh["id"])] = comparators_for_behavior(boundary, beh)
+    return mapping
+
+
 def compare(expected: dict, actual: dict, comparators: list[dict]) -> list[Difference]:
     """Apply every comparator; return differences. Raises on unusable declarations."""
     differences: list[Difference] = []

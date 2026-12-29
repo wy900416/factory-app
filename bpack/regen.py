@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from bpack.compare import Difference, compare
+from bpack.compare import Difference, behavior_comparators_map, compare
 from bpack.frozen import Suite, run_suite, slug
 from bpack.replay import http_downstream_faces
 from bpack.runner import upstream_protocols
@@ -145,12 +145,14 @@ def compare_implementations(
                 suite, path, root=base, interpreter=interpreter, runner_config=runner_config,
             ).actuals
     comparators = suite.boundary["comparators"]
+    beh_comps = behavior_comparators_map(suite.boundary, suite.pack)
     names = list(implementations)
     divergences: list[CaseDivergence] = []
     for case in suite.cases:
+        active_comps = beh_comps.get(case.behavior, comparators)
         pairs: list[PairDiff] = []
         for left, right in itertools.combinations(names, 2):
-            diffs = compare(actuals[left][case.trace], actuals[right][case.trace], comparators)
+            diffs = compare(actuals[left][case.trace], actuals[right][case.trace], active_comps)
             if diffs:
                 pairs.append(PairDiff(left, right, tuple(diffs)))
         if pairs:

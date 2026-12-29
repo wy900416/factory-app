@@ -22,6 +22,7 @@ from factory.feedback import (
     build_violation_feedback,
     contract_check_issues,
     contract_check_signature,
+    summarize_adopt_replay_failure,
     summarize_contract_check,
     summarize_gate_report,
 )
@@ -627,10 +628,40 @@ class Orchestrator:
             self._emit_progress(f"checking contract for {state.feature_id}...")
             check = self.gate.check_contract(wt, [state.feature_id])
             self.store.write_gate_report(state.run_id, f"contract-check-adopt-{attempt}.json", check.to_dict())
-            if check.ok:
+            if not check.ok:
+                issues = contract_check_issues(check, max_items=10)
                 self._emit_progress(
-                    f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
+                    f"contract check failed ({check.errors} errors, {check.warnings} warnings):"
                 )
+                for item in issues:
+                    self._emit_progress(f"  - {item}")
+                sig = contract_check_signature(check)
+                if sig and sig == state.last_failure_signature:
+                    state.repeat_failure_count += 1
+                else:
+                    state.last_failure_signature = sig
+                    state.repeat_failure_count = 1
+                if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                    return self._escalate(
+                        state, "contract_stuck_loop",
+                        f"identical contract validation failure repeated {state.repeat_failure_count} times: {'; '.join(issues[:3])}",
+                        worktree_for_summary=wt,
+                    )
+                feedback = summarize_contract_check(
+                    check,
+                    max_bytes=self.config.budgets.feedback_max_bytes,
+                    repeat_count=state.repeat_failure_count,
+                )
+                state.metadata["contract_feedback"] = feedback
+                self.store.save_state(state)
+                continue
+
+            self._emit_progress(
+                f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
+            )
+            # If genuine open questions remain, hand off to approval to collect human decisions first;
+            # on resume, the loop re-runs and still enforces full live baseline replay before CHG approval.
+            if check.open_questions:
                 state.change_path = _ensure_chg_file_exists(
                     wt, state.feature_id, change_id, self.config.owner,
                     reason=f"adopt baseline for {state.feature_id}",
@@ -640,37 +671,130 @@ class Orchestrator:
                 state.repeat_failure_count = 0
                 self.store.save_state(state)
                 return state
-            issues = contract_check_issues(check, max_items=10)
-            self._emit_progress(
-                f"contract check failed ({check.errors} errors, {check.warnings} warnings):"
+
+            # Mandatory pre-approval baseline replay: check -> reconcile -> discriminating.
+            replay_failure = self._run_adopt_baseline_replay(state, wt, attempt)
+            if replay_failure is not None:
+                stage_name, bundle = replay_failure
+                if bundle.signature and bundle.signature == state.last_failure_signature:
+                    state.repeat_failure_count += 1
+                else:
+                    state.last_failure_signature = bundle.signature
+                    state.repeat_failure_count = 1
+                if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                    return self._escalate(
+                        state, "contract_stuck_loop",
+                        f"identical baseline {stage_name} failure repeated {state.repeat_failure_count} times",
+                        worktree_for_summary=wt,
+                    )
+                state.metadata["contract_feedback"] = bundle.text
+                feedback = bundle.text
+                self.store.save_state(state)
+                continue
+
+            state.change_path = _ensure_chg_file_exists(
+                wt, state.feature_id, change_id, self.config.owner,
+                reason=f"adopt baseline for {state.feature_id}",
             )
-            for item in issues:
-                self._emit_progress(f"  - {item}")
-            sig = contract_check_signature(check)
-            if sig and sig == state.last_failure_signature:
-                state.repeat_failure_count += 1
-            else:
-                state.last_failure_signature = sig
-                state.repeat_failure_count = 1
-            if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
-                return self._escalate(
-                    state, "contract_stuck_loop",
-                    f"identical contract validation failure repeated {state.repeat_failure_count} times: {'; '.join(issues[:3])}",
-                    worktree_for_summary=wt,
-                )
-            feedback = summarize_contract_check(
-                check,
-                max_bytes=self.config.budgets.feedback_max_bytes,
-                repeat_count=state.repeat_failure_count,
-            )
-            state.metadata["contract_feedback"] = feedback
+            state.metadata.pop("contract_feedback", None)
+            state.last_failure_signature = None
+            state.repeat_failure_count = 0
             self.store.save_state(state)
+            return state
 
         return self._escalate(
             state, "contract_convergence_failed",
             f"ADOPT contract check did not converge after {state.contract_attempts} attempts",
             worktree_for_summary=wt,
         )
+
+    def _run_adopt_baseline_replay(self, state: RunState, wt: Path, attempt: int):
+        """Run live baseline replay (`check` -> `reconcile` -> `check-discriminating`).
+
+        Returns `(stage_name, FeedbackBundle)` on failure, or `None` when all stages pass.
+        """
+        assert state.feature_id is not None
+        max_bytes = self.config.budgets.feedback_max_bytes
+        repeat_hint = state.repeat_failure_count + 1 if state.repeat_failure_count >= 1 else 0
+
+        # 1. Live corpus replay (`bp check`).
+        self._emit_progress(f"replaying baseline traces for {state.feature_id}...")
+        try:
+            chk_rep = self.gate.check(wt, feature=state.feature_id)
+        except GateExecutionError as exc:
+            self._emit_progress(f"baseline replay error: {exc}")
+            return (
+                "check",
+                summarize_adopt_replay_failure(
+                    "check", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
+                ),
+            )
+        self.store.write_gate_report(state.run_id, f"adopt-replay-check-{attempt}.json", chk_rep.to_dict())
+        if not chk_rep.ok:
+            summary = chk_rep.summary
+            self._emit_progress(
+                f"baseline replay failed (clean={summary.get('clean', 0)}, "
+                f"regression={summary.get('regression', 0)}, "
+                f"known_deviation={summary.get('known deviation', 0)})"
+            )
+            return (
+                "check",
+                summarize_adopt_replay_failure(
+                    "check", check_report=chk_rep, max_bytes=max_bytes, repeat_count=repeat_hint,
+                ),
+            )
+        self._emit_progress(f"baseline replay passed for {state.feature_id}")
+
+        # 2. Surface reconciliation (`bp reconcile`).
+        self._emit_progress(f"reconciling baseline surface for {state.feature_id}...")
+        try:
+            rec_rep = self.gate.reconcile(wt, feature=state.feature_id)
+        except GateExecutionError as exc:
+            self._emit_progress(f"baseline reconcile error: {exc}")
+            return (
+                "reconcile",
+                summarize_adopt_replay_failure(
+                    "reconcile", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
+                ),
+            )
+        self.store.write_gate_report(state.run_id, f"adopt-reconcile-{attempt}.json", rec_rep.to_dict())
+        if not rec_rep.ok:
+            self._emit_progress(f"baseline reconcile failed ({len(rec_rep.errors)} error(s))")
+            return (
+                "reconcile",
+                summarize_adopt_replay_failure(
+                    "reconcile", errors=rec_rep.errors, max_bytes=max_bytes, repeat_count=repeat_hint,
+                ),
+            )
+        self._emit_progress(
+            f"baseline reconcile passed ({rec_rep.traces} traces, {len(rec_rep.warnings)} warnings)"
+        )
+
+        # 3. Anti-triviality check (`bp check-discriminating`) when policy requires it.
+        if self.config.policy.verify_discriminating:
+            self._emit_progress(f"checking discriminating traces for {state.feature_id}...")
+            try:
+                disc_rep = self.gate.check_discriminating(wt, feature=state.feature_id)
+            except GateExecutionError as exc:
+                self._emit_progress(f"baseline discriminating error: {exc}")
+                return (
+                    "discriminating",
+                    summarize_adopt_replay_failure(
+                        "discriminating", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
+                    ),
+                )
+            self.store.write_gate_report(state.run_id, f"adopt-discriminating-{attempt}.json", disc_rep.to_dict())
+            if not disc_rep.ok:
+                self._emit_progress(f"baseline discriminating failed ({len(disc_rep.errors)} error(s))")
+                return (
+                    "discriminating",
+                    summarize_adopt_replay_failure(
+                        "discriminating", errors=disc_rep.errors, max_bytes=max_bytes, repeat_count=repeat_hint,
+                    ),
+                )
+            self._emit_progress(f"baseline discriminating passed for {state.feature_id}")
+
+        return None
 
     def _run_contract_loop(self, state: RunState, wt: Path) -> RunState:
         assert state.feature_id is not None

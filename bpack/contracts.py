@@ -332,6 +332,7 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
                         pack=contract.pack,
                         check_paths=True,
                         root=run_root,
+                        runner_config=contract.runner_config() or None,
                     )
                 except CorpusError as exc:
                     for err in exc.errors:
@@ -403,14 +404,44 @@ def create_feature(root: Path, title: str, owner: str = "unassigned", *, slug_ov
     return fdir
 
 
+def _protocol_io_schema_doc() -> str:
+    return (
+        "## Exact Protocol Input/Output & Observation Schemas\n\n"
+        "Every trace's `outbound` is compared **only** against the comparator paths listed in its behavior's\n"
+        "`behaviors[].comparators` (projected from the `boundary.comparators` catalog).\n\n"
+        "- **CLI** (`inbound` -> `outbound`):\n"
+        "  - `inbound`: `{\"argv\": [\"cmd\", \"arg1\"]}` (non-empty list of strings)\n"
+        "  - `outbound`: `{\"exit_code\": 0, \"stdout\": \"...\\n\", \"stderr\": \"\"}`\n"
+        "- **HTTP** (`inbound` -> `outbound`):\n"
+        "  - `inbound` (single): `{\"method\": \"GET\", \"path\": \"/items?a=1\", \"headers\": {...}, \"body\": ...}`\n"
+        "  - `inbound` (multi): `{\"requests\": [{\"method\": \"POST\", \"path\": \"/items\", \"body\": {...}}, ...]}`\n"
+        "  - `outbound`: `{\"response\": {\"status\": 200, \"headers\": {\"content-type\": \"application/json\"}, \"body\": \"{...}\"}}`\n"
+        "    (multi-request also populates `outbound.responses` with every response in order; `response` is the last).\n"
+        "    NOTE: HTTP `response.body` is a **string** (e.g. JSON text), NOT a nested object.\n"
+        "- **Kafka** (`inbound` -> `outbound`):\n"
+        "  - `inbound` (single): `{\"topic\": \"orders.created\", \"key\": \"k1\", \"value\": {...}, \"headers\": {...}}`\n"
+        "  - `inbound` (batch): `{\"messages\": [{\"topic\": \"...\", \"key\": \"...\", \"value\": ...}, ...]}`\n"
+        "  - `outbound`: `{\"exit_code\": 0, \"produced\": [{\"topic\": \"...\", \"key\": \"...\", \"value\": \"...\", \"headers\": {...}}], \"committed_offsets\": {\"topic\": {\"0\": 1}}, \"stdout\": \"\", \"stderr\": \"\"}`\n"
+        "- **Isolated mutable state (`mode: inside`)**: when declared with `kind: fs|sqlite` and `target`, the runner adds\n"
+        "  `outbound.state.<store_name>` (file map for `fs`, table row lists for `sqlite`).\n"
+        "- **Downstream stubs (`mode: outside`)**: `trace.downstream` entries provide per-trace stubs\n"
+        "  (HTTP: `{\"service\": \"...\", \"match\": {\"method\": \"GET\", \"path\": \"/...\"}, \"respond\": {\"status\": 200, \"body\": \"...\"}}`;\n"
+        "  Kafka: `{\"service\": \"...\", \"topic\": \"...\", \"error_code\": 0}`). Recorded calls/messages appear in `outbound.downstream`.\n"
+        "- **Known deviations (`ledger/known-deviations.yaml`)**: list of mappings, each requiring\n"
+        "  `id`, `system`, `behaviors` (list), `symptom`, `repro`, `why_excluded`, `risk`, `owner`, `review_by` (YYYY-MM-DD);\n"
+        "  optional `status` (`open`|`closed`), `traces`, and `match` (`path` + one of `contains`/`regex`/`equals`).\n\n"
+    )
+
+
 def build_contract_prompt(feature_id: str) -> str:
     return (
         f"Author the executable behavior contract for `{feature_id}`:\n"
-        f"- `specs/systems/<system>.boundary.yaml` (faces [cli/http/kafka], outcomes, state, env, comparators, unknowns: [])\n"
-        f"- `specs/{feature_id}/behaviors.yaml` (stable `BEH-*`, `requirements: [FR-...]`, `examples: [TR-...]`, `comparators`, `since`)\n"
+        f"- `specs/systems/<system>.boundary.yaml` (faces [cli/http/kafka], outcomes, state, env, comparators catalog, unknowns: [])\n"
+        f"- `specs/{feature_id}/behaviors.yaml` (stable `BEH-*`, `requirements: [FR-...]`, `examples: [TR-...]`, per-behavior `comparators`, `since`)\n"
         f"- `specs/{feature_id}/corpus.jsonl` (complete input/output traces covering every declared outcome)\n"
-        f"- `specs/{feature_id}/runner.yaml` (`source`, `root`, and optional `protocol: http|kafka` / `drain_timeout` / `settle_ms` / `exit_mode` / `interpreter`)\n"
-        f"- `specs/{feature_id}/spec.md` (concise notes + `## Open questions` for any unresolved ambiguity)\n"
+        f"- `specs/{feature_id}/runner.yaml` (`source`, `root`, and optional `protocol: cli|http|kafka` / `commands` / `routes` / `topics` / `drain_timeout` / `settle_ms` / `exit_mode` / `interpreter`)\n"
+        f"- `specs/{feature_id}/spec.md` (concise notes + `## Open questions` for any unresolved ambiguity)\n\n"
+        + _protocol_io_schema_doc()
     )
 
 
@@ -450,8 +481,9 @@ def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
         f"- `behaviors[]`: non-empty list; each item requires `id` (unique, e.g. `BEH-1`), `title`, `given`, `when`, `then`, `examples` (non-empty list of trace IDs in `corpus.jsonl`), `since` (e.g. `<pack>@<version>`), `comparators` (non-empty list of paths declared in `boundary.comparators`). Also include `requirements: [FR-001]` for traceability.\n\n"
         f"### 3. `specs/{feature_id}/corpus.jsonl`\n"
         f"- One JSON object per line.\n"
-        f"- **Mandatory fields**: `id`, `behavior` (matches a `BEH-*` id), `boundary` (matches `<system>@<version>`), `outcome` (key in `boundary.outcomes`), `inbound` (object), `state` (non-empty object; if `paths` is used, boundary must declare a `read-only` store), `env` (non-empty object with `clock`), `outbound` (object), `source` (`prod` | `test` | `hand`).\n\n"
-        f"### 4. `specs/{feature_id}/runner.yaml`\n"
+        f"- **Mandatory fields**: `id`, `behavior` (matches a `BEH-*` id), `boundary` (matches `<system>@<version>`), `outcome` (key in `boundary.outcomes`), `inbound` (object), `state` (non-empty object; if `paths` is used, boundary must declare a `read-only` store), `env` (non-empty object with `clock`), `outbound` (object matching every comparator path in its behavior), `source` (`prod` | `test` | `hand`).\n\n"
+        + _protocol_io_schema_doc()
+        + f"### 4. `specs/{feature_id}/runner.yaml`\n"
         f"- Keys: `source` (entry file/jar), `root` (usually `.`), optional `interpreter` (command prefix list), `protocol` (`cli` | `http` | `kafka`), `commands` / `routes` / `topics`, `serve_args`, `port_env`, `health_path`, `startup_timeout`, `bootstrap_env`, `drain_timeout`, `settle_ms`, `exit_mode`.\n"
         f"- **Multi-protocol applications**:\n"
         f"  - Declare **every** upstream protocol (`cli`, `http`, `kafka`) exposed by the application under `boundary.faces.upstream`, and every external dependency under `boundary.faces.downstream` (`http`, `kafka`).\n"
