@@ -165,6 +165,15 @@ class Contract:
             "drain_timeout",
             "settle_ms",
             "exit_mode",
+            "env",
+            "scenarios",
+            "services",
+            "adapter",
+            "test_command",
+            "test_cwd",
+            "test_timeout",
+            "report_path",
+            "test_behaviors",
         ):
             if key in self.runner and self.runner[key] is not None:
                 cfg[key] = self.runner[key]
@@ -283,6 +292,49 @@ def load_contract(root: Path, feature_dir: Path) -> Contract | None:
                     bt = raw_runner["build_timeout"]
                     if isinstance(bt, bool) or not isinstance(bt, (int, float)) or bt <= 0:
                         contract.errors.append(f"{runner_path}: `build_timeout` must be a positive number")
+                if "services" in raw_runner and raw_runner["services"] is not None:
+                    from bpack.services import validate_services
+
+                    contract.errors.extend(validate_services(raw_runner["services"], str(runner_path)))
+                if "env" in raw_runner and raw_runner["env"] is not None:
+                    if not isinstance(raw_runner["env"], dict):
+                        contract.errors.append(f"{runner_path}: `env` must be a mapping")
+                if "scenarios" in raw_runner and raw_runner["scenarios"] is not None:
+                    sc = raw_runner["scenarios"]
+                    if not isinstance(sc, dict):
+                        contract.errors.append(f"{runner_path}: `scenarios` must be a mapping")
+                    else:
+                        for sc_name, sc_cfg in sc.items():
+                            if not isinstance(sc_cfg, dict):
+                                contract.errors.append(f"{runner_path}: scenarios.{sc_name} must be a mapping")
+                                continue
+                            if "env" in sc_cfg and sc_cfg["env"] is not None and not isinstance(sc_cfg["env"], dict):
+                                contract.errors.append(f"{runner_path}: scenarios.{sc_name}.env must be a mapping")
+                            if "args" in sc_cfg and sc_cfg["args"] is not None and not isinstance(sc_cfg["args"], list):
+                                contract.errors.append(f"{runner_path}: scenarios.{sc_name}.args must be a list")
+                            if "services" in sc_cfg and sc_cfg["services"] is not None and not isinstance(sc_cfg["services"], dict):
+                                contract.errors.append(f"{runner_path}: scenarios.{sc_name}.services must be a mapping")
+                if "test_command" in raw_runner and raw_runner["test_command"] is not None:
+                    tc = raw_runner["test_command"]
+                    if isinstance(tc, str):
+                        if not tc.strip() or not shlex.split(tc):
+                            contract.errors.append(f"{runner_path}: `test_command` must not be empty")
+                    elif isinstance(tc, list):
+                        if not tc or not all(isinstance(x, str) and x.strip() for x in tc):
+                            contract.errors.append(
+                                f"{runner_path}: `test_command` list must contain non-empty strings"
+                            )
+                    else:
+                        contract.errors.append(f"{runner_path}: `test_command` must be a list or string")
+                if "adapter" in raw_runner and raw_runner["adapter"] is not None:
+                    if str(raw_runner["adapter"]).strip().lower() not in ("junit-xml", "pytest", "command"):
+                        contract.errors.append(
+                            f"{runner_path}: `adapter` must be one of 'junit-xml', 'pytest', 'command'"
+                        )
+                if "test_timeout" in raw_runner and raw_runner["test_timeout"] is not None:
+                    tt = raw_runner["test_timeout"]
+                    if isinstance(tt, bool) or not isinstance(tt, (int, float)) or tt <= 0:
+                        contract.errors.append(f"{runner_path}: `test_timeout` must be a positive number")
         except Exception as exc:  # noqa: BLE001
             contract.errors.append(f"{runner_path}: invalid YAML ({exc})")
     return contract
@@ -626,6 +678,10 @@ def build_discover_prompt(
         f"- **Monorepo & compiled artifacts (Java JAR / Go / Rust)**:\n"
         f"  - For a monorepo subproject (e.g. `services/order-app`), set `root: services/order-app` so traces and relative fixtures execute inside that subproject directory, and scope `boundary.yaml` / `behaviors.yaml` strictly to that subproject.\n"
         f"  - Whenever `source` is a gitignored build artifact (like `target/app.jar` or `build/libs/app.jar`), you **MUST** declare `build:` in `runner.yaml`! Clean-tree verification (`bp gate --checkout-head`) exports a fresh `git archive` without untracked files and relies on `runner.yaml`'s `build:` command to produce the artifact.\n"
+        f"- **External dependencies, scenarios & integration-test adapter (P1)**:\n"
+        f"  - `services`: optional list of existing simulators/daemons started before and stopped after each trace (`name`, `command`, optional `cwd`, `env`, `port_env`, `url_env`, `health_path`, `ready_tcp`, `startup_timeout`, `stop_timeout`).\n"
+        f"  - `env` / `scenarios`: define base `env:` and named scenario profiles (`enabled`, `disabled`, `failure`) under `scenarios:` with per-profile `env:`, `args:`, and `services:` overrides; select per trace via `trace.env.scenario` (plus optional `trace.env.env` / `trace.env.args` / `trace.env.services`).\n"
+        f"  - `adapter` / `test_command` / `report_path` / `test_behaviors`: reuse existing JUnit/Maven/Gradle/pytest integration tests as a fail-closed `test-adapter:<feature>` gate check.\n"
         f"- **Multi-protocol applications**:\n"
         f"  - Declare **every** upstream protocol (`cli`, `http`, `kafka`) exposed by the application under `boundary.faces.upstream`, and every external dependency under `boundary.faces.downstream` (`http`, `kafka`).\n"
         f"  - To verify multiple protocols in one feature slice, **omit** `protocol:` in `runner.yaml` so `bpack` routes each trace by its `inbound` shape (`argv` -> `cli`, `method`/`path` or `requests` -> `http`, `topic` or `messages` -> `kafka`), and include all matching surface lists (`commands`, `routes`, `topics`) in `runner.yaml` (required for non-Python runners; Python runners auto-scan each active protocol when omitted).\n"

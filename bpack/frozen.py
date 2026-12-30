@@ -569,6 +569,7 @@ def run_suite(
     trace_ids: Iterable[str] | str | None = None,
     behaviors: Iterable[str] | str | None = None,
     limit: int | None = None,
+    services_root: str | Path | None = None,
 ) -> RunResult:
     ordered = [suite.trace(case.trace) for case in suite.cases]
     selected = select_traces(
@@ -592,6 +593,7 @@ def run_suite(
             command_prefix=interpreter,
             env=env,
             runner_config=runner_config,
+            services_root=services_root,
         )
     comparators = suite.boundary["comparators"]
     beh_comps = behavior_comparators_map(suite.boundary, suite.pack)

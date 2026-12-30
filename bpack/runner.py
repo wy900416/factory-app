@@ -236,17 +236,24 @@ def run_cli(
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
     env: dict[str, str] | None = None,
     verify_state: bool = True,
+    runner_config: dict | None = None,
     max_workers: int | None = None,
+    services_root: str | Path | None = None,
 ) -> dict[str, dict]:
+    from bpack.services import ExternalServicesContext, resolve_scenario_config
+
     if timeout is not None and timeout <= 0:
         raise RunnerError("timeout must be positive or None")
     trace_list = list(traces)
     base = Path(root).resolve()
+    svc_base = Path(services_root).resolve() if services_root is not None else base
     source = Path(source).resolve()
     prefix = [sys.executable] if command_prefix is None else [str(item) for item in command_prefix]
     if command_prefix is not None and any(not item for item in prefix):
         raise RunnerError("command_prefix entries must be non-empty strings")
     environment = build_env(env)
+    cfg = runner_config if isinstance(runner_config, dict) else {}
+    services_spec = cfg.get("services") if isinstance(cfg.get("services"), list) else ()
     has_inside = bool(inside_stores(boundary))
     has_downstream = bool(http_downstream_faces(boundary))
     has_kafka_downstream = bool(kafka_downstream_faces(boundary))
@@ -257,6 +264,7 @@ def run_cli(
         argv = trace.inbound.get("argv") if isinstance(trace.inbound, dict) else None
         if not isinstance(argv, list) or not argv:
             raise RunnerError(f"trace {trace.id}: inbound.argv must be a non-empty list")
+        scenario_env, scenario_args, svc_overrides = resolve_scenario_config(trace.env, cfg)
         replay = ReplayContext(boundary, trace) if has_downstream else None
         kafka_replay = KafkaReplayContext(boundary, trace) if has_kafka_downstream else None
         check_local_state = verify_state and not batch_verify
@@ -266,32 +274,45 @@ def run_cli(
             (kafka_replay if kafka_replay is not None else nullcontext({})) as kafka_env,
         ):
             trace_env = dict(environment)
+            if scenario_env:
+                trace_env.update(scenario_env)
             if replay_env:
                 trace_env.update(replay_env)
             if kafka_env:
                 trace_env.update(kafka_env)
-            try:
-                before = state_fingerprint(trace, work_dir) if check_local_state else None
-            except OSError as exc:
-                raise RunnerError(
-                    f"trace {trace.id}: cannot fingerprint read-only state: {exc}"
-                ) from exc
-            try:
-                proc = subprocess.run(
-                    [*prefix, str(source), *[str(a) for a in argv]],
-                    cwd=work_dir,
-                    env=trace_env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
+            svc_ctx = (
+                ExternalServicesContext(
+                    services_spec, root=svc_base, base_env=trace_env,
+                    service_overrides=svc_overrides, trace_id=trace.id,
                 )
-            except subprocess.TimeoutExpired as exc:
-                raise RunnerError(f"trace {trace.id}: timed out after {timeout:g}s") from exc
-            except OSError as exc:
-                executable = prefix[0] if prefix else str(source)
-                raise RunnerError(f"trace {trace.id}: could not start {executable}: {exc}") from exc
+                if services_spec
+                else nullcontext({})
+            )
+            with svc_ctx as svc_env:
+                if svc_env:
+                    trace_env.update(svc_env)
+                try:
+                    before = state_fingerprint(trace, work_dir) if check_local_state else None
+                except OSError as exc:
+                    raise RunnerError(
+                        f"trace {trace.id}: cannot fingerprint read-only state: {exc}"
+                    ) from exc
+                try:
+                    proc = subprocess.run(
+                        [*prefix, str(source), *[str(a) for a in argv], *scenario_args],
+                        cwd=work_dir,
+                        env=trace_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RunnerError(f"trace {trace.id}: timed out after {timeout:g}s") from exc
+                except OSError as exc:
+                    executable = prefix[0] if prefix else str(source)
+                    raise RunnerError(f"trace {trace.id}: could not start {executable}: {exc}") from exc
             if check_local_state and before is not None:
                 try:
                     after = state_fingerprint(trace, work_dir)
@@ -418,6 +439,7 @@ def run_traces(
     env: dict[str, str] | None = None,
     verify_state: bool = True,
     runner_config: dict | None = None,
+    services_root: str | Path | None = None,
 ) -> dict[str, dict]:
     from bpack.http_runner import run_http
     from bpack.kafka_runner import run_kafka
@@ -444,6 +466,7 @@ def run_traces(
                 env=env,
                 verify_state=verify_state,
                 runner_config=runner_config,
+                services_root=services_root,
             ))
         elif proto == "http":
             actuals.update(run_http(
@@ -456,6 +479,7 @@ def run_traces(
                 env=env,
                 verify_state=verify_state,
                 runner_config=runner_config,
+                services_root=services_root,
             ))
         elif proto == "cli":
             actuals.update(run_cli(
@@ -467,6 +491,8 @@ def run_traces(
                 timeout=timeout,
                 env=env,
                 verify_state=verify_state,
+                runner_config=runner_config,
+                services_root=services_root,
             ))
         else:
             raise RunnerError(f"unsupported upstream protocol: {proto!r}")

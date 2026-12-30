@@ -198,6 +198,7 @@ def run_http(
     verify_state: bool = True,
     runner_config: dict | None = None,
     max_workers: int | None = None,
+    services_root: str | Path | None = None,
 ) -> dict[str, dict]:
     from bpack.runner import (
         RunnerError,
@@ -222,12 +223,16 @@ def run_http(
         raise RunnerError("startup_timeout must be positive")
 
     base = Path(root).resolve()
+    svc_base = Path(services_root).resolve() if services_root is not None else base
     source_path = Path(source).resolve()
     prefix = [sys.executable] if command_prefix is None else [str(item) for item in command_prefix]
     if command_prefix is not None and any(not item for item in prefix):
         raise RunnerError("command_prefix entries must be non-empty strings")
 
+    from bpack.services import ExternalServicesContext, resolve_scenario_config
+
     environment = build_env(env)
+    services_spec = cfg.get("services") if isinstance(cfg.get("services"), list) else ()
     has_inside = bool(inside_stores(boundary))
     has_downstream = bool(http_downstream_faces(boundary))
     has_kafka_downstream = bool(kafka_downstream_faces(boundary))
@@ -247,6 +252,7 @@ def run_http(
         else:
             requests = [inbound]
 
+        scenario_env, scenario_args, svc_overrides = resolve_scenario_config(trace.env, cfg)
         replay = ReplayContext(boundary, trace) if has_downstream else None
         kafka_replay = KafkaReplayContext(boundary, trace) if has_kafka_downstream else None
         check_local_state = verify_state and not batch_verify
@@ -265,9 +271,11 @@ def run_http(
             port = _find_free_port()
             expanded_args = [
                 str(arg).replace("{port}", str(port)).replace("{host}", host)
-                for arg in serve_args
+                for arg in [*serve_args, *scenario_args]
             ]
             trace_env = dict(environment)
+            if scenario_env:
+                trace_env.update(scenario_env)
             if replay_env:
                 trace_env.update(replay_env)
             if kafka_env:
@@ -275,42 +283,53 @@ def run_http(
             trace_env["HOST"] = host
             trace_env[port_env] = str(port)
 
-            cmd = [*prefix, str(source_path), *expanded_args]
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=work_dir,
-                    env=trace_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
+            svc_ctx = (
+                ExternalServicesContext(
+                    services_spec, root=svc_base, base_env=trace_env,
+                    service_overrides=svc_overrides, trace_id=trace.id,
                 )
-            except OSError as exc:
-                executable = prefix[0] if prefix else str(source_path)
-                raise RunnerError(
-                    f"trace {trace.id}: could not start {executable}: {exc}"
-                ) from exc
-
+                if services_spec
+                else nullcontext({})
+            )
             responses: list[dict[str, Any]] = []
-            try:
-                _wait_until_ready(
-                    host,
-                    port,
-                    proc,
-                    trace_id=trace.id,
-                    health_path=str(health_path) if health_path else None,
-                    startup_timeout=startup_timeout,
-                )
-                for req in requests:
-                    responses.append(
-                        _execute_request(
-                            host, port, req, trace_id=trace.id, timeout=req_timeout,
-                        )
+            with svc_ctx as svc_env:
+                if svc_env:
+                    trace_env.update(svc_env)
+                cmd = [*prefix, str(source_path), *expanded_args]
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=work_dir,
+                        env=trace_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                     )
-            finally:
-                _terminate_process(proc)
+                except OSError as exc:
+                    executable = prefix[0] if prefix else str(source_path)
+                    raise RunnerError(
+                        f"trace {trace.id}: could not start {executable}: {exc}"
+                    ) from exc
+
+                try:
+                    _wait_until_ready(
+                        host,
+                        port,
+                        proc,
+                        trace_id=trace.id,
+                        health_path=str(health_path) if health_path else None,
+                        startup_timeout=startup_timeout,
+                    )
+                    for req in requests:
+                        responses.append(
+                            _execute_request(
+                                host, port, req, trace_id=trace.id, timeout=req_timeout,
+                            )
+                        )
+                finally:
+                    _terminate_process(proc)
 
             if check_local_state and before is not None:
                 try:

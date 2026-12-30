@@ -79,6 +79,7 @@ def run_kafka(
     verify_state: bool = True,
     runner_config: dict | None = None,
     max_workers: int | None = None,
+    services_root: str | Path | None = None,
 ) -> dict[str, dict]:
     from bpack.runner import (
         RunnerError,
@@ -108,12 +109,16 @@ def run_kafka(
         raise RunnerError(f"exit_mode must be one of {sorted(EXIT_MODES)}, got {exit_mode!r}")
 
     base = Path(root).resolve()
+    svc_base = Path(services_root).resolve() if services_root is not None else base
     source_path = Path(source).resolve()
     prefix = [sys.executable] if command_prefix is None else [str(item) for item in command_prefix]
     if command_prefix is not None and any(not item for item in prefix):
         raise RunnerError("command_prefix entries must be non-empty strings")
 
+    from bpack.services import ExternalServicesContext, resolve_scenario_config
+
     environment = build_env(env)
+    services_spec = cfg.get("services") if isinstance(cfg.get("services"), list) else ()
     has_inside = bool(inside_stores(boundary))
     has_http_downstream = bool(http_downstream_faces(boundary))
     has_kafka_downstream = bool(kafka_downstream_faces(boundary))
@@ -122,6 +127,7 @@ def run_kafka(
 
     def _run_one(trace, seed_cache: SeedCache | None) -> dict:
         messages = _extract_inbound_messages(trace.inbound, trace.id)
+        scenario_env, scenario_args, svc_overrides = resolve_scenario_config(trace.env, cfg)
         http_replay = ReplayContext(boundary, trace) if has_http_downstream else None
         broker = MockKafkaBroker()
         check_local_state = verify_state and not batch_verify
@@ -151,70 +157,83 @@ def run_kafka(
                     .replace("{bootstrap}", bootstrap)
                     .replace("{host}", broker.host)
                     .replace("{port}", str(broker.port))
-                    for arg in serve_args
+                    for arg in [*serve_args, *scenario_args]
                 ]
                 trace_env = dict(environment)
+                if scenario_env:
+                    trace_env.update(scenario_env)
                 if http_env:
                     trace_env.update(http_env)
                 if kafka_env:
                     trace_env.update(kafka_env)
                 trace_env[bootstrap_env] = bootstrap
 
-                cmd = [*prefix, str(source_path), *expanded_args]
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=work_dir,
-                        env=trace_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
+                svc_ctx = (
+                    ExternalServicesContext(
+                        services_spec, root=svc_base, base_env=trace_env,
+                        service_overrides=svc_overrides, trace_id=trace.id,
                     )
-                except OSError as exc:
-                    executable = prefix[0] if prefix else str(source_path)
-                    raise RunnerError(
-                        f"trace {trace.id}: could not start {executable}: {exc}"
-                    ) from exc
-
+                    if services_spec
+                    else nullcontext({})
+                )
                 stdout_text = ""
                 stderr_text = ""
                 terminated_cleanly = False
-                try:
-                    if exit_mode == "batch":
-                        try:
-                            stdout_text, stderr_text = proc.communicate(timeout=timeout)
-                        except subprocess.TimeoutExpired as exc:
-                            _terminate_process(proc)
-                            raise RunnerError(
-                                f"trace {trace.id}: Kafka worker timed out after {timeout:g}s"
-                            ) from exc
-                    else:
-                        deadline = time.monotonic() + drain_timeout
-                        while True:
-                            if proc.poll() is not None:
-                                stdout_text, stderr_text = proc.communicate()
-                                break
-                            if broker.all_seeded_consumed() and broker.last_activity_age() >= settle_s:
-                                terminated_cleanly = True
-                                break
-                            if time.monotonic() >= deadline:
-                                terminated_cleanly = True
-                                break
-                            time.sleep(0.01)
-                        if proc.poll() is None:
-                            proc.terminate()
+                with svc_ctx as svc_env:
+                    if svc_env:
+                        trace_env.update(svc_env)
+                    cmd = [*prefix, str(source_path), *expanded_args]
+                    try:
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=work_dir,
+                            env=trace_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+                    except OSError as exc:
+                        executable = prefix[0] if prefix else str(source_path)
+                        raise RunnerError(
+                            f"trace {trace.id}: could not start {executable}: {exc}"
+                        ) from exc
+
+                    try:
+                        if exit_mode == "batch":
                             try:
-                                stdout_text, stderr_text = proc.communicate(timeout=3.0)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                                stdout_text, stderr_text = proc.communicate(timeout=3.0)
-                finally:
-                    if proc.poll() is None:
-                        _terminate_process(proc)
-                    else:
-                        _close_pipes(proc)
+                                stdout_text, stderr_text = proc.communicate(timeout=timeout)
+                            except subprocess.TimeoutExpired as exc:
+                                _terminate_process(proc)
+                                raise RunnerError(
+                                    f"trace {trace.id}: Kafka worker timed out after {timeout:g}s"
+                                ) from exc
+                        else:
+                            deadline = time.monotonic() + drain_timeout
+                            while True:
+                                if proc.poll() is not None:
+                                    stdout_text, stderr_text = proc.communicate()
+                                    break
+                                if broker.all_seeded_consumed() and broker.last_activity_age() >= settle_s:
+                                    terminated_cleanly = True
+                                    break
+                                if time.monotonic() >= deadline:
+                                    terminated_cleanly = True
+                                    break
+                                time.sleep(0.01)
+                            if proc.poll() is None:
+                                proc.terminate()
+                                try:
+                                    stdout_text, stderr_text = proc.communicate(timeout=3.0)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    stdout_text, stderr_text = proc.communicate(timeout=3.0)
+                    finally:
+                        if proc.poll() is None:
+                            _terminate_process(proc)
+                        else:
+                            _close_pipes(proc)
 
                 if check_local_state and before is not None:
                     try:

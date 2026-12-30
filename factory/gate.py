@@ -493,6 +493,15 @@ class GateRunner:
             raw=data,
         )
 
+    def test_adapter(self, root: str | Path, *, feature: str, timeout_s: int = 600) -> dict[str, Any]:
+        argv = ["test-adapter", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
+        proc = self._run_bp(argv, timeout_s=timeout_s)
+        if proc.returncode not in (0, 1):
+            raise GateExecutionError(
+                f"bp test-adapter failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+        return self._parse_json(proc, "bp test-adapter")
+
     def protect(
         self,
         root: str | Path,

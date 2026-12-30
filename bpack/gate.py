@@ -27,6 +27,7 @@ from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
 from bpack.runner import RunnerError, ensure_contract_built
+from bpack.test_adapter import run_test_adapter
 from bpack.validate import ValidationError, load_yaml, validate
 
 
@@ -411,6 +412,7 @@ def _run_gate_on_root(
                     exec_root_suite,
                     interpreter=contract.interpreter,
                     runner_config=runner_cfg or None,
+                    services_root=run_root,
                 )
                 checks.append(GateCheck(
                     name=f"frozen:{loaded_suite.suite_id}",
@@ -423,6 +425,24 @@ def _run_gate_on_root(
                 ))
             except (SuiteError, RunnerError, ValueError, OSError) as exc:
                 checks.append(GateCheck(name=f"frozen:{suite_label}", ok=False, detail=str(exc), errors=(str(exc),)))
+
+        if contract.runner.get("test_command"):
+            ta_rep = run_test_adapter(contract, exec_root)
+            ta_errors = (
+                tuple(
+                    f"{c.classname}.{c.name}: {c.detail}"
+                    for c in ta_rep.cases
+                    if c.status in ("failed", "error")
+                )
+                if ta_rep.cases
+                else (() if ta_rep.ok else (ta_rep.detail,))
+            )
+            checks.append(GateCheck(
+                name=f"test-adapter:{feature_id}",
+                ok=ta_rep.ok,
+                detail=ta_rep.detail,
+                errors=ta_errors,
+            ))
 
         if holdout_path_arg is not None and holdout_path_arg.exists():
             h_file = _resolve_holdout_file(holdout_path_arg, feature_id, len(target_dirs))

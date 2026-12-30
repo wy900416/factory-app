@@ -34,6 +34,7 @@ from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
 from bpack.regen import build_regen_prompt, compare_implementations
 from bpack.runner import ensure_contract_built
+from bpack.test_adapter import run_test_adapter
 from bpack.validate import load_yaml, validate
 
 
@@ -310,6 +311,19 @@ def cmd_coverage(args) -> int:
     return 0 if rep.gate_ok else 1
 
 
+def cmd_test_adapter(args) -> int:
+    root = _root(args)
+    fdir, contract = _feature_contract(args.feature, root)
+    rep = run_test_adapter(contract, root)
+    if args.format == "json":
+        print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"test-adapter {fdir.name} ({rep.adapter}): {'PASS' if rep.ok else 'FAIL'} — {rep.detail}")
+        if not rep.ok and rep.output_tail:
+            print(rep.output_tail, file=sys.stderr)
+    return 0 if rep.ok else 1
+
+
 def cmd_freeze(args) -> int:
     root = _root(args)
     fdir, contract = _feature_contract(args.feature, root)
@@ -545,6 +559,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cov.add_argument("--discovered-surface-json")
     p_cov.add_argument("--format", choices=["text", "json"], default="text")
     p_cov.set_defaults(func=cmd_coverage)
+
+    p_ta = sub.add_parser("test-adapter", help="run runner.yaml integration-test adapter (e.g. JUnit XML)")
+    p_ta.add_argument("--root", default=".")
+    p_ta.add_argument("--feature")
+    p_ta.add_argument("--format", choices=["text", "json"], default="text")
+    p_ta.set_defaults(func=cmd_test_adapter)
 
     p_frz = sub.add_parser("freeze", help="freeze a feature's behavior contract into tests/frozen/")
     p_frz.add_argument("--root", default=".")
