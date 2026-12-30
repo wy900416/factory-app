@@ -83,7 +83,7 @@ class GateReport:
     def tests_passed(self) -> bool:
         test_checks = [
             c for c in self.checks
-            if c.name.startswith(("check:", "frozen:", "holdout:"))
+            if c.name.startswith(("check:", "frozen:", "holdout:", "test-adapter:"))
         ]
         return bool(test_checks) and all(c.ok for c in test_checks)
 

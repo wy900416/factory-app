@@ -248,7 +248,39 @@ def _covered_ops_for_contract(root: Path, contract: Contract) -> tuple[dict[str,
         if has_cli_trace:
             covered["cli"] = set(cli_ops)
 
+    # Include operations verified by `verifier: test-adapter` behaviors ONLY when they pass genuine-assertion audit!
+    from bpack.reconcile import _normalize_http_op, _normalize_kafka_op
+    from bpack.test_adapter import audit_mapped_tests, behavior_declared_operations, mapped_test_behaviors
+
+    adapter_behs = mapped_test_behaviors(pack)
+    if adapter_behs:
+        audit_errs = audit_mapped_tests(contract, root)
+        bad_beh_ids = {err.split(":", 1)[0].strip() for err in audit_errs if ":" in err}
+        for beh in adapter_behs:
+            bid = str(beh.get("id") or "")
+            if bid in bad_beh_ids:
+                continue
+            for o in beh.get("outcomes") or []:
+                if isinstance(o, str) and o.strip():
+                    seen_outcomes.add(o.strip())
+            for raw_op in behavior_declared_operations(beh):
+                parts = raw_op.strip().split(maxsplit=1)
+                if len(parts) == 2 and parts[1].startswith("/"):
+                    norm_http = _normalize_http_op(raw_op)
+                    if norm_http in http_ops or any(
+                        canonical_http_route(norm_http) == canonical_http_route(h) for h in http_ops
+                    ):
+                        covered.setdefault("http", set()).add(norm_http)
+                elif _normalize_kafka_op(raw_op) in kafka_topics_set(declared_by_proto):
+                    covered.setdefault("kafka", set()).add(_normalize_kafka_op(raw_op))
+                elif raw_op.strip() in cli_ops:
+                    covered.setdefault("cli", set()).add(raw_op.strip())
+
     return covered, seen_outcomes
+
+
+def kafka_topics_set(declared_by_proto: dict[str, set[str]]) -> set[str]:
+    return declared_by_proto.get("kafka", set())
 
 
 def _is_covered_op(proto: str, discovered_op: str, covered_ops: set[str]) -> bool:

@@ -485,5 +485,350 @@ class TestIntegrationTestAdapter(unittest.TestCase):
             self.assertIn("test_timeout", joined)
 
 
+SPRING_MAIN_CONTROLLER = """\
+package com.example.orders;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.kafka.annotation.KafkaListener;
+
+@RestController
+@RequestMapping("/orders")
+public class OrderController {
+    @GetMapping("/{id}")
+    public String getOrder(@PathVariable String id) { return id; }
+
+    @PostMapping("/cancel")
+    public String cancelOrder() { return "cancelled"; }
+
+    @KafkaListener(topics = "${app.kafka.inbound:orders.inbound}")
+    public void onInbound(String msg) {}
+}
+"""
+
+SPRING_IT_SOURCE = """\
+package com.example.orders;
+
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.SpringBootTest;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.assertj.core.api.Assertions.assertThat;
+
+@SpringBootTest
+public class OrderFlowIT {
+
+    @Test
+    void contextLoads() {
+        // smoke test with zero assertions
+        assertTrue(true);
+    }
+
+    @Disabled
+    @Test
+    void disabledCancelTest() {
+        String res = call("/orders/cancel");
+        assertEquals("cancelled", res);
+    }
+
+    @Test
+    void shouldGetOrder() {
+        String body = call("/orders/42");
+        assertEquals("42", body);
+    }
+
+    @Test
+    void shouldCancelOrder() {
+        String body = call("/orders/cancel");
+        assertCancelled(body);
+    }
+
+    @Test
+    void shouldSettleInboundKafka() {
+        sendKafka("orders.inbound", "{\\"id\\": 7}");
+        assertThat(readStatus(7)).isEqualTo("SETTLED");
+    }
+
+    private void assertCancelled(String body) {
+        assertEquals("cancelled", body);
+    }
+
+    private String call(String path) { return path; }
+    private void sendKafka(String topic, String payload) {}
+    private String readStatus(int id) { return "SETTLED"; }
+}
+"""
+
+
+class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
+    def _setup_spring_project(self, root: Path) -> None:
+        (root / "src/main/java/com/example/orders").mkdir(parents=True, exist_ok=True)
+        (root / "src/test/java/com/example/orders").mkdir(parents=True, exist_ok=True)
+        (root / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+        (root / ".gitignore").write_text("target/\n.factory/runs/\n", encoding="utf-8")
+        (root / "src/main/java/com/example/orders/OrderController.java").write_text(
+            SPRING_MAIN_CONTROLLER, encoding="utf-8"
+        )
+        (root / "src/test/java/com/example/orders/OrderFlowIT.java").write_text(
+            SPRING_IT_SOURCE, encoding="utf-8"
+        )
+        # Simulated Maven test runner emitting fresh JUnit 5 Surefire XML
+        (root / "fake_mvn_test.py").write_text(
+            "import os, sys, time\n"
+            "from pathlib import Path\n"
+            "mode = os.environ.get('FAKE_MVN_MODE', 'all')\n"
+            "if mode == 'stale_noop':\n"
+            "    sys.exit(0)\n"
+            "rep = Path('target/surefire-reports')\n"
+            "rep.mkdir(parents=True, exist_ok=True)\n"
+            "if mode == 'omit_cancel':\n"
+            "    cases = [\n"
+            "        '<testcase classname=\"com.example.orders.OrderFlowIT\" name=\"shouldGetOrder()\"/>',\n"
+            "        '<testcase classname=\"com.example.orders.OrderFlowIT\" name=\"shouldSettleInboundKafka()\"/>',\n"
+            "    ]\n"
+            "else:\n"
+            "    cases = [\n"
+            "        '<testcase classname=\"com.example.orders.OrderFlowIT\" name=\"contextLoads()\"/>',\n"
+            "        '<testcase classname=\"com.example.orders.OrderFlowIT\" name=\"shouldGetOrder()\"/>',\n"
+            "        '<testcase classname=\"com.example.orders.OrderFlowIT\" name=\"shouldCancelOrder()\"/>',\n"
+            "        '<testcase classname=\"com.example.orders.OrderFlowIT\" name=\"shouldSettleInboundKafka()\"/>',\n"
+            "    ]\n"
+            "xml = f'<testsuite name=\"com.example.orders.OrderFlowIT\" tests=\"{len(cases)}\" timestamp=\"{time.time_ns()}\">' + ''.join(cases) + '</testsuite>'\n"
+            "(rep / 'TEST-com.example.orders.OrderFlowIT.xml').write_text(xml, encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+
+    def test_static_assertion_auditor_and_fresh_xml_checks(self) -> None:
+        from bpack.test_adapter import audit_mapped_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_spring_project(root)
+            (root / "specs/systems").mkdir(parents=True)
+            fdir = root / "specs/001-orders"
+            fdir.mkdir(parents=True)
+
+            boundary = {
+                "system": "orders", "owner": "tony", "version": 1, "declared_at": "2026-01-01",
+                "faces": {
+                    "upstream": [
+                        {"protocol": "http", "operations": ["GET /orders/{id}", "POST /orders/cancel"]},
+                        {"protocol": "kafka", "operations": ["orders.inbound"]},
+                    ],
+                    "user": [{"surface": "api", "observables": ["response"]}],
+                    "downstream": [],
+                },
+                "outcomes": {"ok": "verified"},
+                "state": {"files": {"mode": "read-only", "paths": "per trace"}},
+                "env": {"clock": "fixed"},
+                "comparators": [{"path": "response.status", "mode": "exact"}],
+                "unknowns": [],
+            }
+            (root / "specs/systems/orders.boundary.yaml").write_text(yaml.safe_dump(boundary), encoding="utf-8")
+
+            def _write_behaviors(beh_list: list[dict], env_mode: str = "all") -> None:
+                (fdir / "behaviors.yaml").write_text(
+                    yaml.safe_dump({
+                        "pack": "orders/it", "version": 1, "boundary": "orders@1",
+                        "owner": "tony", "updated_at": "2026-01-01", "behaviors": beh_list,
+                    }),
+                    encoding="utf-8",
+                )
+                (fdir / "runner.yaml").write_text(
+                    yaml.safe_dump({
+                        "root": ".",
+                        "adapter": "junit-xml",
+                        "test_command": [sys.executable, "fake_mvn_test.py"],
+                        "env": {"FAKE_MVN_MODE": env_mode},
+                    }),
+                    encoding="utf-8",
+                )
+
+            # 1. Smoke/tautology test `contextLoads` + `@Disabled` test + mismatched operation test all fail audit!
+            _write_behaviors([
+                {
+                    "id": "BEH-SMOKE", "title": "smoke", "requirements": ["FR-1"],
+                    "verifier": "test-adapter", "operation": "GET /orders/{id}",
+                    "tests": ["OrderFlowIT#contextLoads"],
+                    "given": "g", "when": "w", "then": "t", "since": 1,
+                },
+                {
+                    "id": "BEH-DISABLED", "title": "disabled", "requirements": ["FR-2"],
+                    "verifier": "test-adapter", "operation": "POST /orders/cancel",
+                    "tests": ["OrderFlowIT#disabledCancelTest"],
+                    "given": "g", "when": "w", "then": "t", "since": 1,
+                },
+                {
+                    "id": "BEH-MISMATCH", "title": "wrong test for cancel", "requirements": ["FR-3"],
+                    "verifier": "test-adapter", "operation": "POST /orders/cancel",
+                    "tests": ["OrderFlowIT#shouldGetOrder"],
+                    "given": "g", "when": "w", "then": "t", "since": 1,
+                },
+            ])
+            c_bad = load_contract(root, fdir)
+            assert c_bad is not None and not c_bad.errors
+            errs = audit_mapped_tests(c_bad, root)
+            joined = "\n".join(errs)
+            self.assertIn("BEH-SMOKE", joined)
+            self.assertIn("no genuine assertions", joined)
+            self.assertIn("BEH-DISABLED", joined)
+            self.assertIn("disabled/skipped", joined)
+            self.assertIn("BEH-MISMATCH", joined)
+            self.assertIn("POST /orders/cancel", joined)
+
+            # 2. Valid helper-assertion & Kafka-anchor mappings pass static audit,
+            #    but fail dynamic execution if XML is stale or omits a mapped method!
+            valid_behs = [
+                {
+                    "id": "BEH-GET", "title": "get", "requirements": ["FR-1"],
+                    "verifier": "test-adapter", "operation": "GET /orders/{id}",
+                    "tests": ["com.example.orders.OrderFlowIT#shouldGetOrder"],
+                    "given": "g", "when": "w", "then": "t", "since": 1,
+                },
+                {
+                    "id": "BEH-CANCEL", "title": "cancel", "requirements": ["FR-2"],
+                    "verifier": "test-adapter", "operation": "POST /orders/cancel",
+                    "tests": ["OrderFlowIT#shouldCancelOrder"],
+                    "given": "g", "when": "w", "then": "t", "since": 1,
+                },
+                {
+                    "id": "BEH-KAFKA", "title": "kafka", "requirements": ["FR-3"],
+                    "verifier": "test-adapter", "operation": "orders.inbound",
+                    "tests": ["OrderFlowIT#shouldSettleInboundKafka"],
+                    "given": "g", "when": "w", "then": "t", "since": 1,
+                },
+            ]
+            _write_behaviors(valid_behs, env_mode="omit_cancel")
+            c_omit = load_contract(root, fdir)
+            self.assertEqual(audit_mapped_tests(c_omit, root), [])
+            rep_omit = run_test_adapter(c_omit, root)
+            self.assertFalse(rep_omit.ok)
+            self.assertTrue(any("shouldCancelOrder" in e for e in rep_omit.missing_mapped_tests))
+
+            # Stale XML left on disk must NOT satisfy a no-op test_command!
+            _write_behaviors(valid_behs, env_mode="stale_noop")
+            rep_stale = run_test_adapter(load_contract(root, fdir), root)
+            self.assertFalse(rep_stale.ok)
+            self.assertIn("fresh JUnit XML", rep_stale.detail)
+
+            # Fresh complete run passes all 3 mapped behaviors!
+            _write_behaviors(valid_behs, env_mode="all")
+            rep_ok = run_test_adapter(load_contract(root, fdir), root)
+            self.assertTrue(rep_ok.ok, rep_ok.detail)
+            self.assertEqual(rep_ok.verified_behaviors, ("BEH-GET", "BEH-CANCEL", "BEH-KAFKA"))
+
+    def test_factory_adopt_pure_test_adapter_rejects_vacuous_and_delivers_valid(self) -> None:
+        from factory.config import BudgetsConfig, FactoryConfig, PolicyConfig
+        from factory.drivers.mock import CallbackDriver
+        from factory.orchestrator import Orchestrator
+        from tests.helpers import TempWorkspace, git
+
+        tw = TempWorkspace()
+        try:
+            repo = tw.tmp / "spring-repo"
+            repo.mkdir(parents=True)
+            self._setup_spring_project(repo)
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "t@example.com")
+            git(repo, "config", "user.name", "T")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "initial spring boot repo with ITs")
+
+            prompts: list[str] = []
+
+            def contract_fn(task):
+                prompts.append(task.prompt)
+                attempt = len(prompts)
+                fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
+                (task.workdir / "specs/systems").mkdir(parents=True, exist_ok=True)
+                (task.workdir / "specs/systems/orders.boundary.yaml").write_text(
+                    yaml.safe_dump({
+                        "system": "orders", "owner": "tony", "version": 1, "declared_at": "2026-01-01",
+                        "faces": {
+                            "upstream": [
+                                {"protocol": "http", "operations": ["GET /orders/{id}", "POST /orders/cancel"]},
+                                {"protocol": "kafka", "operations": ["orders.inbound"]},
+                            ],
+                            "user": [{"surface": "api", "observables": ["response"]}],
+                            "downstream": [],
+                        },
+                        "outcomes": {"ok": "verified via integration tests"},
+                        "state": {"files": {"mode": "read-only", "paths": "per trace"}},
+                        "env": {"clock": "fixed"},
+                        "comparators": [{"path": "response.status", "mode": "exact"}],
+                        "unknowns": [],
+                    }),
+                    encoding="utf-8",
+                )
+                fdir = task.workdir / "specs" / fid
+                # Attempt 1 tries to cheat with `contextLoads`; Attempt 2 maps real asserting IT methods!
+                cancel_test = (
+                    "OrderFlowIT#contextLoads"
+                    if attempt == 1
+                    else "OrderFlowIT#shouldCancelOrder"
+                )
+                (fdir / "behaviors.yaml").write_text(
+                    yaml.safe_dump({
+                        "pack": "orders/it", "version": 1, "boundary": "orders@1",
+                        "owner": "tony", "updated_at": "2026-01-01",
+                        "behaviors": [
+                            {
+                                "id": "BEH-GET", "title": "get order", "requirements": ["FR-001"],
+                                "verifier": "test-adapter", "operation": "GET /orders/{id}",
+                                "tests": ["OrderFlowIT#shouldGetOrder"],
+                                "given": "order exists", "when": "GET /orders/42", "then": "returns 42",
+                                "since": 1,
+                            },
+                            {
+                                "id": "BEH-CANCEL", "title": "cancel order", "requirements": ["FR-002"],
+                                "verifier": "test-adapter", "operation": "POST /orders/cancel",
+                                "tests": [cancel_test],
+                                "given": "order active", "when": "POST /orders/cancel", "then": "cancels order",
+                                "since": 1,
+                            },
+                            {
+                                "id": "BEH-KAFKA", "title": "settle inbound kafka", "requirements": ["FR-003"],
+                                "verifier": "test-adapter", "operation": "orders.inbound",
+                                "tests": ["OrderFlowIT#shouldSettleInboundKafka"],
+                                "given": "inbound event", "when": "consumed", "then": "status SETTLED",
+                                "since": 1,
+                            },
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+                # Notice: 0 corpus traces (pure `verifier: test-adapter`) and NO runnable fat JAR!
+                (fdir / "corpus.jsonl").write_text("", encoding="utf-8")
+                (fdir / "runner.yaml").write_text(
+                    yaml.safe_dump({
+                        "root": ".",
+                        "adapter": "junit-xml",
+                        "test_command": [sys.executable, "fake_mvn_test.py"],
+                    }),
+                    encoding="utf-8",
+                )
+                return 0, f"attempt {attempt}"
+
+            cfg = FactoryConfig(
+                owner="tony",
+                bp_home=None,
+                deliver="local-commit",
+                budgets=BudgetsConfig(contract_attempts=3, coding_attempts=2, stuck_repeat_limit=3),
+                policy=PolicyConfig(verify_discriminating=True),
+            )
+            orch = Orchestrator(repo, cfg, contract_driver=CallbackDriver(contract_fn, name="mock-ai"))
+            done = orch.run_adopt(source=".", auto_approve=True)
+            self.assertEqual(done.status, "delivered", done.last_error)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("no genuine assertions", prompts[1])
+            self.assertTrue(done.metadata["coverage_summary"]["coverage_complete"])
+
+            git(repo, "checkout", "factory/integration")
+            gate_rep = run_gate(repo, features=(str(done.feature_id),))
+            self.assertTrue(gate_rep.ok, [(c.name, c.detail, c.errors) for c in gate_rep.checks if not c.ok])
+            self.assertTrue(gate_rep.tests_passed)
+            self.assertTrue(gate_rep.coverage_complete)
+        finally:
+            tw.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

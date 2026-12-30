@@ -70,9 +70,15 @@ def verify_discriminating(
     *,
     root: str | Path = ".",
     runner_config: dict | None = None,
+    contract=None,
+    workspace_root: str | Path | None = None,
 ) -> list[str]:
-    """Return errors for any behavior whose public traces fail to kill a trivial stub."""
-    traces = load_corpus(corpus_path, boundary=boundary, pack=pack, check_paths=True, root=root)
+    """Return errors for any behavior whose verification fails anti-triviality checks."""
+    from bpack.test_adapter import audit_mapped_tests, is_test_adapter_behavior, mapped_test_behaviors
+
+    traces = load_corpus(
+        corpus_path, boundary=boundary, pack=pack, check_paths=True, root=root, runner_config=runner_config,
+    )
     by_behavior: dict[str, list] = {}
     for trace in traces:
         by_behavior.setdefault(trace.behavior, []).append(trace)
@@ -86,18 +92,22 @@ def verify_discriminating(
     beh_comps = behavior_comparators_map(boundary, pack)
     errors: list[str] = []
 
+    # 1. Audit `verifier: test-adapter` behaviors for genuine assertions & operation anchors.
+    if mapped_test_behaviors(pack) and contract is not None:
+        errors.extend(audit_mapped_tests(contract, workspace_root or root))
+
     traces_by_proto: dict[str, list] = {}
     for trace in traces:
         proto = resolve_trace_protocol(trace, boundary, runner_config)
         traces_by_proto.setdefault(proto, []).append(trace)
 
-    # Check every behavior that has traces (and flag behaviors with no traces).
-    behavior_ids = [
+    # 2. Check trace-verified behaviors against trivial stubs.
+    trace_behavior_ids = [
         str(behavior.get("id") or "")
         for behavior in pack.get("behaviors") or []
-        if str(behavior.get("id") or "")
+        if isinstance(behavior, dict) and str(behavior.get("id") or "") and not is_test_adapter_behavior(behavior)
     ]
-    for bid in behavior_ids:
+    for bid in trace_behavior_ids:
         if not by_behavior.get(bid):
             errors.append(f"{bid}: no public traces to kill trivial stubs")
 
@@ -127,7 +137,7 @@ def verify_discriminating(
                 except RunnerError:
                     continue
 
-                for bid in behavior_ids:
+                for bid in trace_behavior_ids:
                     beh_traces = proto_by_behavior.get(bid)
                     if not beh_traces:
                         continue

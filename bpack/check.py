@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from bpack.classify import (
+    CLEAN,
     REGRESSION,
     Report,
     TraceResult,
@@ -19,6 +20,8 @@ from bpack.classify import (
 from bpack.compare import Difference, behavior_comparators_map
 from bpack.corpus import CorpusError, Trace, load_corpus, select_traces
 from bpack.runner import run_traces
+from bpack.test_adapter import mapped_test_behaviors, trace_verified_behaviors
+from bpack.validate import boundary_id
 
 
 @dataclass
@@ -140,6 +143,38 @@ def evaluate_check(
         for behavior in pack.get("behaviors") or []
         if isinstance(behavior, dict) and behavior.get("id")
     }
+    adapter_behs = mapped_test_behaviors(pack)
+    has_trace_behs = bool(trace_verified_behaviors(pack))
+
+    if not all_traces and adapter_behs and not has_trace_behs and not trace_ids:
+        # Pure `verifier: test-adapter` contract (0 direct corpus traces).
+        change = load_change(change_path) if change_path else None
+        empty_report = Report(
+            boundary=boundary_id(boundary),
+            pack=f"{pack['pack']}@{pack['version']}",
+            change=change.change if change else None,
+            change_status=change.status if change else None,
+            results=(),
+            require_accepted=not allow_proposed,
+            available_traces=0,
+        )
+        return CheckOutcome(
+            report=empty_report,
+            actuals={},
+            traces=[],
+            all_traces=[],
+            boundary=boundary,
+            pack=pack,
+            change=change,
+            known_deviations=[],
+            filters={
+                "trace": list(trace_ids),
+                "behavior": list(behaviors),
+                "limit": limit,
+                "allow_proposed": allow_proposed,
+            },
+        )
+
     traces = select_traces(
         all_traces,
         trace_ids=trace_ids,

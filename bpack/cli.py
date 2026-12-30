@@ -34,7 +34,7 @@ from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
 from bpack.regen import build_regen_prompt, compare_implementations
 from bpack.runner import ensure_contract_built
-from bpack.test_adapter import run_test_adapter
+from bpack.test_adapter import mapped_test_behaviors, run_test_adapter, trace_verified_behaviors
 from bpack.validate import load_yaml, validate
 
 
@@ -212,11 +212,16 @@ def cmd_check(args) -> int:
 def cmd_reconcile(args) -> int:
     root = _root(args)
     _, contract = _feature_contract(args.feature, root)
-    source = args.source or contract.source
-    if not source:
-        raise ValueError("pass --source or declare `source:` in runner.yaml")
-    source_path = ensure_contract_built(contract, root, override_source=args.source)
     run_root = contract.resolve_run_root(root)
+    source = args.source or contract.source
+    has_trace_behs = bool(trace_verified_behaviors(contract.pack))
+    if not source and has_trace_behs:
+        raise ValueError("pass --source or declare `source:` in runner.yaml")
+    source_path = (
+        ensure_contract_built(contract, root, override_source=args.source)
+        if source
+        else run_root
+    )
     boundary = contract.boundary
     pack = contract.pack
     traces = load_corpus(
@@ -267,13 +272,15 @@ def cmd_check_discriminating(args) -> int:
     fdir, contract = _feature_contract(args.feature, root)
     boundary = load_yaml(contract.boundary_path)
     pack = load_yaml(contract.path / "behaviors.yaml")
-    run_root = _resolve(contract.run_root, root)
+    run_root = contract.resolve_run_root(root)
     disc_errors = verify_discriminating(
         boundary,
         pack,
         contract.corpus_path,
         root=run_root,
         runner_config=contract.runner_config() or None,
+        contract=contract,
+        workspace_root=root,
     )
     if args.format == "json":
         print(json.dumps({
@@ -351,7 +358,13 @@ def cmd_freeze(args) -> int:
     run_root = contract.resolve_run_root(root)
     if args.verify_discriminating:
         disc_errors = verify_discriminating(
-            boundary, pack, contract.corpus_path, root=run_root, runner_config=contract.runner_config() or None,
+            boundary,
+            pack,
+            contract.corpus_path,
+            root=run_root,
+            runner_config=contract.runner_config() or None,
+            contract=contract,
+            workspace_root=root,
         )
         if disc_errors:
             for err in disc_errors:

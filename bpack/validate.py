@@ -305,20 +305,70 @@ def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
         for field in ("title", "given", "when", "then"):
             if not behavior.get(field):
                 errors.append(f"{where}: missing `{field}`")
+        verifier = str(behavior.get("verifier") or "trace").strip().lower()
+        if verifier not in {"trace", "test-adapter"}:
+            errors.append(f"{where}: verifier must be 'trace' or 'test-adapter', got {verifier!r}")
+        if "operation" in behavior and behavior["operation"] is not None:
+            if not isinstance(behavior["operation"], str) or not behavior["operation"].strip():
+                errors.append(f"{where}: `operation` must be a non-empty string")
+        if "operations" in behavior and behavior["operations"] is not None:
+            ops_val = behavior["operations"]
+            if not isinstance(ops_val, list) or not ops_val or not all(
+                isinstance(o, str) and o.strip() for o in ops_val
+            ):
+                errors.append(f"{where}: `operations` must be a non-empty list of strings")
+        if "outcomes" in behavior and behavior["outcomes"] is not None:
+            out_val = behavior["outcomes"]
+            declared_outcomes = set((boundary or {}).get("outcomes") or {})
+            if not isinstance(out_val, list) or not all(isinstance(o, str) and o.strip() for o in out_val):
+                errors.append(f"{where}: `outcomes` must be a list of non-empty strings")
+            elif declared_outcomes:
+                for o in out_val:
+                    if o not in declared_outcomes:
+                        errors.append(f"{where}: outcome {o!r} is not declared in boundary.outcomes")
+
         examples = behavior.get("examples")
-        if not isinstance(examples, list) or not examples or not all(isinstance(e, str) and e for e in examples):
-            errors.append(f"{where}: examples must be a non-empty list of trace ids")
+        if verifier == "test-adapter":
+            tests = behavior.get("tests")
+            if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
+                errors.append(f"{where}: `verifier: test-adapter` requires a non-empty `tests` list")
+            else:
+                for t_sel in tests:
+                    s = t_sel.strip()
+                    has_sep = ("#" in s and all(p.strip() for p in s.rsplit("#", 1))) or (
+                        "::" in s and all(p.strip() for p in s.rsplit("::", 1))
+                    )
+                    if not has_sep:
+                        errors.append(
+                            f"{where}: test selector {t_sel!r} must qualify method as "
+                            "`ClassName#methodName` or `path/test_file.py::test_name`"
+                        )
+            if examples is not None and (
+                not isinstance(examples, list) or not all(isinstance(e, str) and e for e in examples)
+            ):
+                errors.append(f"{where}: examples must be a list of trace ids")
+            comparators = behavior.get("comparators")
+            if comparators is not None:
+                if not isinstance(comparators, list):
+                    errors.append(f"{where}: comparators must be a list")
+                elif declared_paths:
+                    for path in comparators:
+                        if path not in declared_paths:
+                            errors.append(f"{where}: comparator {path!r} is not declared in the boundary")
+        else:
+            if not isinstance(examples, list) or not examples or not all(isinstance(e, str) and e for e in examples):
+                errors.append(f"{where}: examples must be a non-empty list of trace ids")
+            comparators = behavior.get("comparators")
+            if not isinstance(comparators, list) or not comparators:
+                errors.append(f"{where}: comparators must be a non-empty list")
+            elif declared_paths:
+                for path in comparators:
+                    if path not in declared_paths:
+                        errors.append(f"{where}: comparator {path!r} is not declared in the boundary")
         if "since" not in behavior:
             errors.append(f"{where}: missing `since`")
         if "invariants" in behavior and not isinstance(behavior["invariants"], list):
             errors.append(f"{where}: invariants must be a list")
-        comparators = behavior.get("comparators")
-        if not isinstance(comparators, list) or not comparators:
-            errors.append(f"{where}: comparators must be a non-empty list")
-        elif declared_paths:
-            for path in comparators:
-                if path not in declared_paths:
-                    errors.append(f"{where}: comparator {path!r} is not declared in the boundary")
     return errors
 
 

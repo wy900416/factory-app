@@ -163,6 +163,36 @@ def _has_human_exclusion_authorization(state: RunState) -> bool:
     return False
 
 
+def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
+    """Return `(has_trace_behaviors, needs_test_adapter)` for `specs/<feature_id>`."""
+    fdir = wt / "specs" / feature_id
+    beh_path = fdir / "behaviors.yaml"
+    runner_path = fdir / "runner.yaml"
+    has_trace = False
+    has_adapter_beh = False
+    if beh_path.is_file():
+        try:
+            pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+            for beh in (pack.get("behaviors") or []) if isinstance(pack, dict) else []:
+                if not isinstance(beh, dict):
+                    continue
+                if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter":
+                    has_adapter_beh = True
+                else:
+                    has_trace = True
+        except Exception:  # noqa: BLE001
+            has_trace = True
+    has_test_cmd = False
+    if runner_path.is_file():
+        try:
+            rdoc = yaml.safe_load(runner_path.read_text(encoding="utf-8")) or {}
+            if isinstance(rdoc, dict) and rdoc.get("test_command"):
+                has_test_cmd = True
+        except Exception:  # noqa: BLE001
+            pass
+    return has_trace, (has_adapter_beh or has_test_cmd)
+
+
 def _inspect_contract_scope(wt: Path, feature_id: str) -> dict[str, Any] | None:
     beh_path = wt / "specs" / feature_id / "behaviors.yaml"
     if not beh_path.is_file():
@@ -945,33 +975,68 @@ class Orchestrator:
                     ),
                 )
 
-        # 1. Live corpus replay (`bp check`).
-        self._emit_progress(f"replaying baseline traces for {state.feature_id}...")
-        try:
-            chk_rep = self.gate.check(wt, feature=state.feature_id)
-        except GateExecutionError as exc:
-            self._emit_progress(f"baseline replay error: {exc}")
-            return (
-                "check",
-                summarize_adopt_replay_failure(
-                    "check", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
-                ),
-            )
-        self.store.write_gate_report(state.run_id, f"adopt-replay-check-{attempt}.json", chk_rep.to_dict())
-        if not chk_rep.ok:
-            summary = chk_rep.summary
-            self._emit_progress(
-                f"baseline replay failed (clean={summary.get('clean', 0)}, "
-                f"regression={summary.get('regression', 0)}, "
-                f"known_deviation={summary.get('known deviation', 0)})"
-            )
-            return (
-                "check",
-                summarize_adopt_replay_failure(
-                    "check", check_report=chk_rep, max_bytes=max_bytes, repeat_count=repeat_hint,
-                ),
-            )
-        self._emit_progress(f"baseline replay passed for {state.feature_id}")
+        has_trace_behs, needs_test_adapter = _feature_uses_test_adapter(wt, state.feature_id)
+
+        # 1. Live corpus replay (`bp check`) when trace-verified behaviors exist.
+        if has_trace_behs:
+            self._emit_progress(f"replaying baseline traces for {state.feature_id}...")
+            try:
+                chk_rep = self.gate.check(wt, feature=state.feature_id)
+            except GateExecutionError as exc:
+                self._emit_progress(f"baseline replay error: {exc}")
+                return (
+                    "check",
+                    summarize_adopt_replay_failure(
+                        "check", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
+                    ),
+                )
+            self.store.write_gate_report(state.run_id, f"adopt-replay-check-{attempt}.json", chk_rep.to_dict())
+            if not chk_rep.ok:
+                summary = chk_rep.summary
+                self._emit_progress(
+                    f"baseline replay failed (clean={summary.get('clean', 0)}, "
+                    f"regression={summary.get('regression', 0)}, "
+                    f"known_deviation={summary.get('known deviation', 0)})"
+                )
+                return (
+                    "check",
+                    summarize_adopt_replay_failure(
+                        "check", check_report=chk_rep, max_bytes=max_bytes, repeat_count=repeat_hint,
+                    ),
+                )
+            self._emit_progress(f"baseline replay passed for {state.feature_id}")
+
+        # 1b. Integration-test adapter verification (`bp test-adapter`) + genuine-assertion audit.
+        if needs_test_adapter:
+            self._emit_progress(f"running integration-test adapter for {state.feature_id}...")
+            try:
+                ta_raw = self.gate.test_adapter(wt, feature=state.feature_id)
+            except GateExecutionError as exc:
+                self._emit_progress(f"baseline test-adapter error: {exc}")
+                return (
+                    "test-adapter",
+                    summarize_adopt_replay_failure(
+                        "test-adapter", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
+                    ),
+                )
+            self.store.write_gate_report(state.run_id, f"adopt-test-adapter-{attempt}.json", ta_raw)
+            if not ta_raw.get("ok"):
+                ta_errs: list[str] = list(ta_raw.get("audit_errors") or ())
+                for tc in ta_raw.get("cases") or ():
+                    if isinstance(tc, dict) and tc.get("status") in ("failed", "error"):
+                        ta_errs.append(f"{tc.get('classname', '')}.{tc.get('name', '')}: {tc.get('detail', 'failed')}")
+                if not ta_errs:
+                    ta_errs.append(str(ta_raw.get("detail") or "test-adapter failed"))
+                if ta_raw.get("output_tail"):
+                    ta_errs.append(f"output: {str(ta_raw['output_tail'])[-400:]}")
+                self._emit_progress(f"baseline test-adapter failed ({ta_raw.get('detail', '')})")
+                return (
+                    "test-adapter",
+                    summarize_adopt_replay_failure(
+                        "test-adapter", errors=ta_errs, max_bytes=max_bytes, repeat_count=repeat_hint,
+                    ),
+                )
+            self._emit_progress(f"baseline test-adapter passed ({ta_raw.get('detail', '')})")
 
         # 2. Surface reconciliation (`bp reconcile`).
         self._emit_progress(f"reconciling baseline surface for {state.feature_id}...")

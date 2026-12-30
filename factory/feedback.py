@@ -206,7 +206,15 @@ def summarize_adopt_replay_failure(
         elif stage == "discriminating":
             lines += [
                 "",
-                "Strengthen the public traces for the failing behavior(s) so they kill the listed trivial stub(s).",
+                "Strengthen the public traces for the failing behavior(s) so they kill the listed trivial stub(s), "
+                "or ensure mapped integration tests (`verifier: test-adapter`) contain genuine assertions.",
+            ]
+        elif stage == "test-adapter":
+            lines += [
+                "",
+                "Ensure `runner.yaml` `test_command` runs and passes every mapped `ClassName#methodName` test, "
+                "and ensure every mapped test method contains genuine non-vacuous assertions exercising the "
+                "behavior's declared `operation`.",
             ]
 
     signature = hashlib.sha256("|".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]

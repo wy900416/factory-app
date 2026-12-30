@@ -72,7 +72,8 @@ def suite_hash(manifest: dict) -> str:
 class Case:
     behavior: str
     trace: str
-    since: int | None = None
+    since: int | str | None = None
+    verifier: str = "trace"
 
 
 @dataclass(frozen=True)
@@ -230,19 +231,26 @@ def load_suite(path: str | Path) -> Suite:
         if behavior is None:
             errors.append(f"{where}: unknown behavior {row['behavior']!r}")
             continue
-        trace = by_id.get(row["trace"])
-        if trace is None:
-            errors.append(f"{where}: trace {row['trace']!r} is not in the corpus")
-            continue
-        if trace.behavior != row["behavior"]:
-            errors.append(f"{where}: trace {row['trace']!r} belongs to {trace.behavior!r}")
-            continue
+        row_verifier = str(row.get("verifier") or "trace").strip().lower()
+        if row_verifier == "test-adapter":
+            expected_tests = {f"test:{str(t).strip()}" for t in (behavior.get("tests") or [])}
+            if row["trace"] not in expected_tests:
+                errors.append(f"{where}: mapped test case {row['trace']!r} is not declared in behavior {row['behavior']!r}")
+                continue
+        else:
+            trace = by_id.get(row["trace"])
+            if trace is None:
+                errors.append(f"{where}: trace {row['trace']!r} is not in the corpus")
+                continue
+            if trace.behavior != row["behavior"]:
+                errors.append(f"{where}: trace {row['trace']!r} belongs to {trace.behavior!r}")
+                continue
         if row.get("since") != behavior.get("since"):
             errors.append(f"{where}: since {row.get('since')!r} does not match behavior.since {behavior.get('since')!r}")
         if row["trace"] in seen:
             errors.append(f"{where}: duplicate trace {row['trace']!r}")
         seen.add(row["trace"])
-        cases.append(Case(row["behavior"], row["trace"], row.get("since")))
+        cases.append(Case(row["behavior"], row["trace"], row.get("since"), row_verifier))
 
     covered = {case.behavior for case in cases}
     for behavior in behaviors:
@@ -443,6 +451,8 @@ def strip_holdout_traces(
             for beh in pack_doc.get("behaviors") or []:
                 if not isinstance(beh, dict) or not beh.get("id"):
                     continue
+                if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter":
+                    continue
                 bid = str(beh["id"])
                 examples = beh.get("examples") or []
                 if not examples:
@@ -475,10 +485,13 @@ def generate(
         raise SuiteError(errors)
 
     corpus_path = Path(corpus_path)
-    try:
-        raw_text = corpus_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise SuiteError([f"{corpus_path}: {exc}"]) from exc
+    if corpus_path.is_file():
+        try:
+            raw_text = corpus_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise SuiteError([f"{corpus_path}: {exc}"]) from exc
+    else:
+        raw_text = ""
     traces = load_corpus(
         corpus_path, boundary=boundary, pack=pack,
         check_paths=True, root=root, text=raw_text,
@@ -490,6 +503,15 @@ def generate(
 
     cases: list[dict] = []
     for behavior in pack["behaviors"]:
+        if str(behavior.get("verifier") or "trace").strip().lower() == "test-adapter":
+            for test_sel in behavior.get("tests") or []:
+                cases.append({
+                    "behavior": behavior["id"],
+                    "trace": f"test:{str(test_sel).strip()}",
+                    "verifier": "test-adapter",
+                    "since": behavior.get("since"),
+                })
+            continue
         for example in behavior["examples"]:
             trace = by_id.get(example)
             if trace is None:
@@ -518,7 +540,9 @@ def generate(
     (out_dir / "pack.json").write_text(canonical_json(pack_doc), encoding="utf-8", newline="\n")
     (out_dir / "cases.json").write_text(canonical_json({"cases": cases}), encoding="utf-8", newline="\n")
     (out_dir / "corpus.jsonl").write_text(
-        "\n".join(canonical_json(row) for row in raw_rows) + "\n", encoding="utf-8", newline="\n",
+        ("\n".join(canonical_json(row) for row in raw_rows) + "\n") if raw_rows else "",
+        encoding="utf-8",
+        newline="\n",
     )
     requires = capture_fixtures(traces, root, out_dir)
 
@@ -571,7 +595,32 @@ def run_suite(
     limit: int | None = None,
     services_root: str | Path | None = None,
 ) -> RunResult:
-    ordered = [suite.trace(case.trace) for case in suite.cases]
+    trace_suite_cases = [case for case in suite.cases if case.verifier != "test-adapter"]
+    adapter_suite_cases = [case for case in suite.cases if case.verifier == "test-adapter"]
+    if not trace_suite_cases and adapter_suite_cases and not trace_ids:
+        wanted_behs = (
+            {str(b).strip() for b in ([behaviors] if isinstance(behaviors, str) else behaviors) if str(b).strip()}
+            if behaviors
+            else None
+        )
+        matched_adapter = [
+            c for c in adapter_suite_cases
+            if wanted_behs is None or c.behavior in wanted_behs
+        ]
+        if limit is not None:
+            matched_adapter = matched_adapter[:limit]
+        if not matched_adapter:
+            raise SuiteError(["0 frozen cases selected/executed (fail-closed)"])
+        return RunResult(
+            suite.suite_id,
+            len(matched_adapter),
+            (),
+            total_cases=len(suite.cases),
+            actuals={},
+            selected=tuple(c.trace for c in matched_adapter),
+        )
+
+    ordered = [suite.trace(case.trace) for case in trace_suite_cases]
     selected = select_traces(
         ordered,
         trace_ids=trace_ids,
@@ -580,7 +629,7 @@ def run_suite(
         known_behaviors=suite.behavior_ids,
     )
     selected_ids = {trace.id for trace in selected}
-    cases = [case for case in suite.cases if case.trace in selected_ids]
+    cases = [case for case in trace_suite_cases if case.trace in selected_ids]
     if not cases:
         raise SuiteError(["0 frozen cases selected/executed (fail-closed)"])
     by_id = {trace.id: trace for trace in selected}

@@ -475,9 +475,29 @@ def reconcile(
             else:
                 result.errors.append(f"implementation command {command!r} is not declared")
 
+    from bpack.test_adapter import behavior_declared_operations, is_test_adapter_behavior
+
+    adapter_behs = [
+        b for b in (pack.get("behaviors") or [])
+        if isinstance(b, dict) and is_test_adapter_behavior(b)
+    ]
+    adapter_http_requests: list[tuple[str, str]] = []
+    adapter_kafka_topics: set[str] = set()
+    adapter_outcomes: set[str] = set()
+    for beh in adapter_behs:
+        for o in beh.get("outcomes") or []:
+            if isinstance(o, str) and o.strip():
+                adapter_outcomes.add(o.strip())
+        for raw_op in behavior_declared_operations(beh):
+            parts = raw_op.strip().split(maxsplit=1)
+            if len(parts) == 2 and parts[1].startswith("/"):
+                adapter_http_requests.append((parts[0].upper(), parts[1].split("?", 1)[0]))
+            else:
+                adapter_kafka_topics.add(_normalize_kafka_op(raw_op))
+
     http_ops = declared_by_proto.get("http", set())
     if http_ops:
-        seen_requests = _trace_http_requests(traces)
+        seen_requests = _trace_http_requests(traces) + adapter_http_requests
         for operation in sorted(http_ops):
             parsed = _http_op_pattern(operation)
             if parsed is None:
@@ -486,28 +506,32 @@ def reconcile(
             if not any(
                 req_method == method and path_re.fullmatch(req_path)
                 for req_method, req_path in seen_requests
-            ):
+            ) and operation not in {_normalize_http_op(f"{m} {p}") for m, p in adapter_http_requests}:
                 result.errors.append(f"declared HTTP operation {operation!r} has no corpus trace")
 
     kafka_topics = declared_by_proto.get("kafka", set())
     if kafka_topics:
-        seen_topics = _trace_kafka_topics(traces)
+        seen_topics = _trace_kafka_topics(traces) | adapter_kafka_topics
         for topic in sorted(kafka_topics):
             if topic not in seen_topics:
                 result.errors.append(f"declared Kafka topic {topic!r} has no corpus trace")
 
     declared_outcomes = set(boundary.get("outcomes") or {})
-    seen_outcomes = {trace.outcome for trace in traces}
-    for outcome in sorted(declared_outcomes - seen_outcomes):
-        result.errors.append(f"declared outcome {outcome!r} has no corpus trace")
+    seen_outcomes = {trace.outcome for trace in traces} | adapter_outcomes
+    all_behaviors = [b for b in (pack.get("behaviors") or []) if isinstance(b, dict)]
+    all_adapter_only = bool(all_behaviors) and len(adapter_behs) == len(all_behaviors) and not traces
+    if not all_adapter_only:
+        for outcome in sorted(declared_outcomes - seen_outcomes):
+            result.errors.append(f"declared outcome {outcome!r} has no corpus trace")
     for outcome in sorted(seen_outcomes - declared_outcomes):
         result.errors.append(f"corpus outcome {outcome!r} is not declared")
 
-    behavior_ids = {behavior.get("id") for behavior in pack.get("behaviors") or []}
-    seen_behaviors = {trace.behavior for trace in traces}
+    adapter_behavior_ids = {b.get("id") for b in adapter_behs if b.get("id")}
+    behavior_ids = {behavior.get("id") for behavior in all_behaviors if behavior.get("id")}
+    seen_behaviors = {trace.behavior for trace in traces} | adapter_behavior_ids
     for behavior in sorted(behavior_ids - seen_behaviors):
         result.errors.append(f"behavior {behavior!r} has no corpus trace")
-    for behavior in sorted(seen_behaviors - behavior_ids):
+    for behavior in sorted({trace.behavior for trace in traces} - behavior_ids):
         result.errors.append(f"corpus behavior {behavior!r} is not in the pack")
 
     stores = boundary.get("state") or {}

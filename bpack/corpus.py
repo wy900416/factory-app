@@ -417,6 +417,9 @@ def load_corpus(
         errors.append(f"pack.boundary {pack.get('boundary')!r} does not match {b_id!r}")
 
     behaviors: dict[str, dict] = {}
+    has_trace_behavior = False
+    has_adapter_behavior = False
+    adapter_covered_outcomes: set[str] = set()
     for beh in pack.get("behaviors") or []:
         bid = beh.get("id")
         if not bid:
@@ -425,19 +428,30 @@ def load_corpus(
         if bid in behaviors:
             errors.append(f"pack: duplicate behavior id {bid!r}")
         behaviors[bid] = beh
-        if not beh.get("examples"):
-            errors.append(f"pack: behavior {bid!r} has no examples")
+        is_adapter = str(beh.get("verifier") or "trace").strip().lower() == "test-adapter"
+        if is_adapter:
+            has_adapter_behavior = True
+            for o in beh.get("outcomes") or []:
+                if isinstance(o, str) and o.strip():
+                    adapter_covered_outcomes.add(o.strip())
+        else:
+            has_trace_behavior = True
+            if not beh.get("examples"):
+                errors.append(f"pack: behavior {bid!r} has no examples")
 
     outcomes = _declared_outcomes(boundary)
-    coverage: dict[str, int] = {o: 0 for o in outcomes}
+    coverage: dict[str, int] = {o: (1 if o in adapter_covered_outcomes else 0) for o in outcomes}
     seen_ids: dict[str, int] = {}
     raw_by_id: dict[str, dict] = {}
 
-    try:
-        text = text if text is not None else Path(path).read_text(encoding="utf-8")
-        lines = text.splitlines()
-    except OSError as exc:
-        raise CorpusError([f"{path}: {exc}"]) from exc
+    if text is None and not Path(path).is_file() and has_adapter_behavior and not has_trace_behavior:
+        lines: list[str] = []
+    else:
+        try:
+            text = text if text is not None else Path(path).read_text(encoding="utf-8")
+            lines = text.splitlines()
+        except OSError as exc:
+            raise CorpusError([f"{path}: {exc}"]) from exc
 
     for n, line in enumerate(lines, 1):
         if not line.strip():
@@ -532,11 +546,12 @@ def load_corpus(
                         f"{raw_by_id[example].get('behavior')!r}"
                     )
 
-        for outcome, count in coverage.items():
-            if count == 0:
-                errors.append(f"{b_id}: declared outcome {outcome!r} has no corpus trace")
+        if has_trace_behavior:
+            for outcome, count in coverage.items():
+                if count == 0:
+                    errors.append(f"{b_id}: declared outcome {outcome!r} has no corpus trace")
 
-    if not traces and not errors:
+    if not traces and not errors and (has_trace_behavior or not has_adapter_behavior):
         errors.append(f"{path}: corpus contains 0 traces (fail-closed)")
 
     if check_paths:

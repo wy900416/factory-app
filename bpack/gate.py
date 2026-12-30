@@ -27,7 +27,7 @@ from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
 from bpack.runner import RunnerError, ensure_contract_built
-from bpack.test_adapter import run_test_adapter
+from bpack.test_adapter import mapped_test_behaviors, run_test_adapter, trace_verified_behaviors
 from bpack.validate import ValidationError, load_yaml, validate
 
 
@@ -64,7 +64,7 @@ class GateReport:
     def tests_passed(self) -> bool:
         test_checks = [
             c for c in self.checks
-            if c.name.startswith(("check:", "frozen:", "holdout:"))
+            if c.name.startswith(("check:", "frozen:", "holdout:", "test-adapter:"))
         ]
         return bool(test_checks) and all(c.ok for c in test_checks)
 
@@ -256,7 +256,10 @@ def _run_gate_on_root(
             ))
             continue
 
-        if not contract.source:
+        has_trace_behs = bool(trace_verified_behaviors(contract.pack))
+        has_adapter_behs = bool(mapped_test_behaviors(contract.pack))
+
+        if not contract.source and has_trace_behs:
             checks.append(GateCheck(
                 name=f"contract:{feature_id}",
                 ok=False,
@@ -266,24 +269,27 @@ def _run_gate_on_root(
             continue
 
         run_root = contract.resolve_run_root(exec_root)
-        try:
-            source_path = ensure_contract_built(contract, exec_root)
-        except (RunnerError, ContractError, OSError, ValueError) as exc:
-            checks.append(GateCheck(
-                name=f"build:{feature_id}",
-                ok=False,
-                detail=str(exc),
-                errors=(str(exc),),
-            ))
-            continue
-        if not source_path.is_file():
-            checks.append(GateCheck(
-                name=f"contract:{feature_id}",
-                ok=False,
-                detail=f"missing runner.yaml source file: {contract.source}",
-                errors=(f"{feature_id}: source file not found: {contract.source}",),
-            ))
-            continue
+        if contract.source:
+            try:
+                source_path = ensure_contract_built(contract, exec_root)
+            except (RunnerError, ContractError, OSError, ValueError) as exc:
+                checks.append(GateCheck(
+                    name=f"build:{feature_id}",
+                    ok=False,
+                    detail=str(exc),
+                    errors=(str(exc),),
+                ))
+                continue
+            if has_trace_behs and not source_path.is_file():
+                checks.append(GateCheck(
+                    name=f"contract:{feature_id}",
+                    ok=False,
+                    detail=f"missing runner.yaml source file: {contract.source}",
+                    errors=(f"{feature_id}: source file not found: {contract.source}",),
+                ))
+                continue
+        else:
+            source_path = run_root
 
         boundary = contract.boundary if contract.boundary is not None else load_yaml(contract.boundary_path)
         pack = contract.pack
@@ -426,22 +432,21 @@ def _run_gate_on_root(
             except (SuiteError, RunnerError, ValueError, OSError) as exc:
                 checks.append(GateCheck(name=f"frozen:{suite_label}", ok=False, detail=str(exc), errors=(str(exc),)))
 
-        if contract.runner.get("test_command"):
+        if contract.runner.get("test_command") or has_adapter_behs:
             ta_rep = run_test_adapter(contract, exec_root)
-            ta_errors = (
-                tuple(
-                    f"{c.classname}.{c.name}: {c.detail}"
-                    for c in ta_rep.cases
-                    if c.status in ("failed", "error")
-                )
-                if ta_rep.cases
-                else (() if ta_rep.ok else (ta_rep.detail,))
-            )
+            case_errs = [
+                f"{c.classname}.{c.name}: {c.detail}"
+                for c in ta_rep.cases
+                if c.status in ("failed", "error")
+            ]
+            combined_ta_errs = [*ta_rep.audit_errors, *case_errs]
+            if not combined_ta_errs and not ta_rep.ok:
+                combined_ta_errs.append(ta_rep.detail)
             checks.append(GateCheck(
                 name=f"test-adapter:{feature_id}",
                 ok=ta_rep.ok,
                 detail=ta_rep.detail,
-                errors=ta_errors,
+                errors=tuple(combined_ta_errs),
             ))
 
         if holdout_path_arg is not None and holdout_path_arg.exists():

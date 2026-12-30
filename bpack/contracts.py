@@ -237,14 +237,19 @@ def load_contract(root: Path, feature_dir: Path) -> Contract | None:
     if not beh_path.is_file():
         contract.errors.append(f"{feature_dir.name}: missing behaviors.yaml")
         return contract
-    if not corpus_path.is_file():
-        contract.errors.append(f"{feature_dir.name}: missing corpus.jsonl")
 
     try:
         contract.pack = load_yaml(beh_path)
     except ValidationError as exc:
         contract.errors.extend(exc.errors)
         return contract
+
+    from bpack.test_adapter import mapped_test_behaviors, trace_verified_behaviors
+
+    has_trace_beh = bool(trace_verified_behaviors(contract.pack))
+    has_adapter_beh = bool(mapped_test_behaviors(contract.pack))
+    if not corpus_path.is_file() and (has_trace_beh or not has_adapter_beh):
+        contract.errors.append(f"{feature_dir.name}: missing corpus.jsonl")
 
     boundary_ref = str(contract.pack.get("boundary") or "").strip()
     if not boundary_ref:
@@ -337,6 +342,11 @@ def load_contract(root: Path, feature_dir: Path) -> Contract | None:
                         contract.errors.append(f"{runner_path}: `test_timeout` must be a positive number")
         except Exception as exc:  # noqa: BLE001
             contract.errors.append(f"{runner_path}: invalid YAML ({exc})")
+    if has_adapter_beh and not contract.runner.get("test_command"):
+        contract.errors.append(
+            f"{feature_dir.name}: behavior(s) declare `verifier: test-adapter`, "
+            "so runner.yaml must declare non-empty `test_command`"
+        )
     return contract
 
 
@@ -414,6 +424,11 @@ def trace_matrix(root: Path, feature_dir: Path) -> dict[str, Any]:
             continue
         bid = str(beh["id"])
         examples = [str(e) for e in (beh.get("examples") or []) if str(e) in corpus_ids]
+        mapped_tests = (
+            [str(t).strip() for t in (beh.get("tests") or []) if isinstance(t, str) and str(t).strip()]
+            if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter"
+            else []
+        )
         reqs = beh.get("requirements") or []
         if isinstance(reqs, str):
             reqs = [reqs]
@@ -424,12 +439,17 @@ def trace_matrix(root: Path, feature_dir: Path) -> dict[str, Any]:
             rid_s = str(rid).strip()
             if not rid_s:
                 continue
-            entry = by_req.setdefault(rid_s, {"behaviors": [], "traces": []})
+            entry = by_req.setdefault(rid_s, {"behaviors": [], "traces": [], "tests": []})
             if bid not in entry["behaviors"]:
                 entry["behaviors"].append(bid)
             for tr in examples:
                 if tr not in entry["traces"]:
                     entry["traces"].append(tr)
+            for mt in mapped_tests:
+                if mt not in entry["tests"]:
+                    entry["tests"].append(mt)
+                if mt not in entry["traces"]:
+                    entry["traces"].append(mt)
     return {
         "feature": feature_dir.name,
         "pack": f"{contract.pack_id}@{contract.version}" if contract.pack_id else None,
@@ -468,20 +488,34 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
                 issues.append({"level": "error", "code": "contract.invalid", "message": err})
             for warn in contract.warnings:
                 issues.append({"level": "warning", "code": "contract.warning", "message": warn})
-            if contract.boundary and contract.corpus_path and contract.corpus_path.is_file():
+            if contract.boundary and contract.corpus_path and (
+                contract.corpus_path.is_file() or bool(contract.pack.get("behaviors"))
+            ):
                 try:
                     run_root = contract.resolve_run_root(root)
-                    load_corpus(
-                        contract.corpus_path,
-                        boundary=contract.boundary,
-                        pack=contract.pack,
-                        check_paths=True,
-                        root=run_root,
-                        runner_config=contract.runner_config() or None,
-                    )
+                    if contract.corpus_path.is_file():
+                        load_corpus(
+                            contract.corpus_path,
+                            boundary=contract.boundary,
+                            pack=contract.pack,
+                            check_paths=True,
+                            root=run_root,
+                            runner_config=contract.runner_config() or None,
+                        )
                 except CorpusError as exc:
                     for err in exc.errors:
                         issues.append({"level": "error", "code": "corpus.invalid", "message": err})
+
+                # Static genuine-assertion & behavioral-anchor audit for `verifier: test-adapter` behaviors
+                from bpack.test_adapter import audit_mapped_tests, mapped_test_behaviors
+
+                if mapped_test_behaviors(contract.pack) and not contract.errors:
+                    for a_err in audit_mapped_tests(contract, root):
+                        issues.append({
+                            "level": "error",
+                            "code": "contract.invalid_mapped_test",
+                            "message": f"{fdir.name}: {a_err}",
+                        })
 
                 # Requirement (`FR-*`) completeness check against spec.md
                 from bpack.coverage import extract_declared_requirements
@@ -601,7 +635,16 @@ def _protocol_io_schema_doc() -> str:
         "  Recorded calls/messages/exchanges appear in `outbound.downstream`.\n"
         "- **Known deviations (`ledger/known-deviations.yaml`)**: list of mappings, each requiring\n"
         "  `id`, `system`, `behaviors` (list), `symptom`, `repro`, `why_excluded`, `risk`, `owner`, `review_by` (YYYY-MM-DD);\n"
-        "  optional `status` (`open`|`closed`), `traces`, and `match` (`path` + one of `contains`/`regex`/`equals`).\n\n"
+        "  optional `status` (`open`|`closed`), `traces`, and `match` (`path` + one of `contains`/`regex`/`equals`).\n"
+        "- **Integration-test-verified behaviors (`verifier: test-adapter`)**:\n"
+        "  When a complex business behavior is already verified by an existing JUnit/pytest integration test\n"
+        "  (e.g. `@SpringBootTest`, `@EmbeddedKafka`, Testcontainers) and cannot easily run as a standalone process trace,\n"
+        "  declare on the behavior in `behaviors.yaml`:\n"
+        "  `verifier: test-adapter`, `operation: \"POST /api/orders/cancel\"` (or `operations: [...]`),\n"
+        "  `tests: [\"com.example.OrderFlowIT#shouldCancelOrder\"]` (MUST qualify `#methodName` or `::test_fn`),\n"
+        "  `examples: []`, `comparators: []` (optional `outcomes: [...]`), and configure `test_command` in `runner.yaml`.\n"
+        "  NOTE: `bpack` audits mapped test source code and fresh JUnit XML reports — smoke tests without genuine\n"
+        "  assertions (e.g. `contextLoads()`) or tests unrelated to the declared `operation` are rejected!\n\n"
     )
 
 
