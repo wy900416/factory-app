@@ -9,14 +9,9 @@ import unittest
 from pathlib import Path
 
 from bpack.contracts import load_contract
-from bpack.discovery import discover_business_surface, format_discovered_surface_markdown
+from bpack.discovery import discover_test_inventory
 from bpack.runner import _resolve_max_workers, apply_gradle_settings, ensure_contract_built
-from bpack.test_adapter import (
-    audit_cache_stats,
-    audit_mapped_tests,
-    clear_audit_cache,
-    run_test_adapter,
-)
+from bpack.test_adapter import run_test_adapter
 from factory.config import BudgetsConfig, ConfigError, FactoryConfig, PolicyConfig, init_config_file, load_config
 from factory.drivers.mock import CallbackDriver
 from factory.gate import GateRunner
@@ -43,10 +38,8 @@ def _junit_xml(classname: str, method: str) -> str:
 class AdoptEfficiencyAndGradleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tw = TempWorkspace()
-        clear_audit_cache()
 
     def tearDown(self) -> None:
-        clear_audit_cache()
         self.tw.cleanup()
 
     def _write_boundary(self, repo: Path, system: str, upstream: list[dict], *, outcomes: dict[str, str] | None = None) -> None:
@@ -129,17 +122,11 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             f"    (d2 / 'TEST-OrderIT.xml').write_text({_junit_xml('com.acme.OrderIT', 'fetchesOrder')!r}, encoding='utf-8')\n",
         )
 
-        surface = discover_business_surface(repo, "services/order-app")
-        bi = surface.build_info
-        self.assertEqual(bi["build_tool"], "gradle")
-        self.assertEqual(bi["wrapper"], "./gradlew")
-        self.assertEqual(bi["build_cwd"], ".")
-        self.assertEqual(bi["gradle_project_path"], ":services:order-app")
-        self.assertEqual(bi["suggested_build_cmd"], ["./gradlew", ":services:order-app:bootJar"])
-        self.assertEqual(bi["suggested_test_cmd"], ["./gradlew", ":services:order-app:test"])
-        self.assertEqual(bi["extra_test_tasks"], [":services:order-app:integrationTest"])
-        md = format_discovered_surface_markdown(surface)
-        self.assertIn("Auto-Discovered Build, Wrapper & JUnit Report Settings", md)
+        inv = discover_test_inventory(repo, "services/order-app")
+        self.assertEqual(inv["build"]["build_tool"], "gradle")
+        self.assertEqual(inv["build"]["wrapper"], "./gradlew")
+        inv_names = {c["name"] for c in inv["test_classes"]}
+        self.assertEqual(inv_names, {"com.acme.OrderUnitTest", "com.acme.OrderIT"})
 
         self._write_boundary(
             repo,
@@ -152,11 +139,9 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             "pack: order-app/http\nversion: 1\nboundary: order-app@1\nowner: team\nupdated_at: '2026-01-01'\n"
             "behaviors:\n"
             "  - id: BEH-1\n    title: create order\n    requirements: [FR-001]\n"
-            "    verifier: test-adapter\n    operation: POST /orders\n    tests: ['OrderUnitTest#createsOrder']\n"
-            "    given: payload\n    when: post\n    then: created\n    comparators: [status, body]\n    since: order-app/http@1\n"
+            "    evidence:\n      kind: test\n      tests: ['OrderUnitTest#createsOrder']\n"
             "  - id: BEH-2\n    title: get order\n    requirements: [FR-002]\n"
-            "    verifier: test-adapter\n    operation: GET /orders/{id}\n    tests: ['OrderIT#fetchesOrder']\n"
-            "    given: id\n    when: get\n    then: found\n    comparators: [status, body]\n    since: order-app/http@1\n",
+            "    evidence:\n      kind: test\n      tests: ['OrderIT#fetchesOrder']\n",
             encoding="utf-8",
         )
         (fdir / "runner.yaml").write_text(
@@ -229,18 +214,15 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import pathlib\n"
             "m = pathlib.Path('modules/billing/target')\n"
+            "(m / 'surefire-reports').mkdir(parents=True, exist_ok=True)\n"
+            "(m / 'failsafe-reports').mkdir(parents=True, exist_ok=True)\n"
             f"(m / 'surefire-reports' / 'TEST-BillingUnitTest.xml').write_text({_junit_xml('com.acme.BillingUnitTest', 'unitInvoices')!r}, encoding='utf-8')\n"
             f"(m / 'failsafe-reports' / 'TEST-BillingIT.xml').write_text({_junit_xml('com.acme.BillingIT', 'itInvoices')!r}, encoding='utf-8')\n",
         )
 
-        surface = discover_business_surface(repo, "modules/billing")
-        bi = surface.build_info
-        self.assertEqual(bi["build_tool"], "maven")
-        self.assertEqual(bi["wrapper"], "./mvnw")
-        self.assertEqual(bi["build_cwd"], ".")
-        self.assertEqual(bi["suggested_build_cmd"], ["./mvnw", "-B", "-pl", "modules/billing", "-am", "-DskipTests", "package"])
-        self.assertEqual(bi["suggested_source"], "target/billing-1.0.jar")
-        self.assertEqual(bi["junit_report_dirs"], ["target/surefire-reports", "target/failsafe-reports"])
+        inv = discover_test_inventory(repo, "modules/billing")
+        self.assertEqual(inv["build"]["build_tool"], "maven")
+        self.assertEqual(inv["build"]["wrapper"], "./mvnw")
 
         self._write_boundary(repo, "billing", [{"protocol": "http", "operations": ["GET /invoices"], "auth": "none"}])
         fdir = repo / "specs" / "001-billing"
@@ -249,11 +231,9 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             "pack: billing/http\nversion: 1\nboundary: billing@1\nowner: team\nupdated_at: '2026-01-01'\n"
             "behaviors:\n"
             "  - id: BEH-1\n    title: unit list\n    requirements: [FR-001]\n"
-            "    verifier: test-adapter\n    operation: GET /invoices\n    tests: ['BillingUnitTest#unitInvoices']\n"
-            "    given: seeded\n    when: list\n    then: ok\n    comparators: [status, body]\n    since: billing/http@1\n"
+            "    evidence:\n      kind: test\n      tests: ['BillingUnitTest#unitInvoices']\n"
             "  - id: BEH-2\n    title: it list\n    requirements: [FR-002]\n"
-            "    verifier: test-adapter\n    operation: GET /invoices\n    tests: ['BillingIT#itInvoices']\n"
-            "    given: seeded\n    when: list\n    then: ok\n    comparators: [status, body]\n    since: billing/http@1\n",
+            "    evidence:\n      kind: test\n      tests: ['BillingIT#itInvoices']\n",
             encoding="utf-8",
         )
         (fdir / "runner.yaml").write_text(
@@ -273,86 +253,6 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
         self.assertTrue(rep.ok, rep.detail)
         self.assertEqual(rep.total, 2)
         self.assertEqual(set(rep.verified_behaviors), {"BEH-1", "BEH-2"})
-
-    def test_monorepo_scoped_audit_and_content_hash_cache_invalidation(self) -> None:
-        repo = self.tw.tmp / "cache-mono"
-        svc_a = repo / "services" / "svc-a"
-        svc_b = repo / "services" / "svc-b"
-        (svc_a / "src" / "main" / "java").mkdir(parents=True)
-        (svc_a / "src" / "test" / "java").mkdir(parents=True)
-        (svc_b / "src" / "test" / "java").mkdir(parents=True)
-        test_a = svc_a / "src" / "test" / "java" / "SvcATest.java"
-        test_a.write_text(
-            'class SvcATest { @Test void checksHealth() { assertEquals(200, get("/items")); } }\n',
-            encoding="utf-8",
-        )
-        test_b = svc_b / "src" / "test" / "java" / "SvcBTest.java"
-        test_b.write_text(
-            'class SvcBTest { @Test void sibling() { assertEquals(1, 2); } }\n',
-            encoding="utf-8",
-        )
-        self._write_boundary(repo, "svc-a", [{"protocol": "http", "operations": ["GET /items"], "auth": "none"}])
-        fdir = repo / "specs" / "001-svc-a"
-        fdir.mkdir(parents=True)
-        beh_file = fdir / "behaviors.yaml"
-        beh_file.write_text(
-            "pack: svc-a/http\nversion: 1\nboundary: svc-a@1\nowner: team\nupdated_at: '2026-01-01'\n"
-            "behaviors:\n"
-            "  - id: BEH-1\n    title: list items\n    requirements: [FR-001]\n"
-            "    verifier: test-adapter\n    operation: GET /items\n    tests: ['SvcATest#checksHealth']\n"
-            "    given: seeded\n    when: get\n    then: returns items\n    comparators: [status, body]\n    since: svc-a/http@1\n",
-            encoding="utf-8",
-        )
-        (fdir / "runner.yaml").write_text(
-            "root: services/svc-a\ntest_command: ['true']\n",
-            encoding="utf-8",
-        )
-        contract = load_contract(repo, fdir)
-        assert contract is not None
-
-        cache_dir = self.tw.tmp / "audit-cache"
-        old_env = os.environ.get("BP_AUDIT_CACHE_DIR")
-        os.environ["BP_AUDIT_CACHE_DIR"] = str(cache_dir)
-        try:
-            clear_audit_cache()
-            # 1. Cold miss
-            self.assertEqual(audit_mapped_tests(contract, repo), [])
-            self.assertEqual(audit_cache_stats(), {"hits": 0, "misses": 1})
-
-            # 2. Memory hit + unaffected by sibling svc-b edit
-            test_b.write_text('class SvcBTest { @Test void changedSibling() {} }\n', encoding="utf-8")
-            self.assertEqual(audit_mapped_tests(contract, repo), [])
-            self.assertEqual(audit_cache_stats(), {"hits": 1, "misses": 1})
-
-            # 3. Disk cache hit after clearing memory cache (preserving counters via manual dict reset test)
-            import bpack.test_adapter as ta
-            ta._AUDIT_MEM_CACHE.clear()
-            self.assertEqual(audit_mapped_tests(contract, repo), [])
-            self.assertEqual(audit_cache_stats(), {"hits": 2, "misses": 1})
-
-            # 4. 1-byte/source edit removing genuine assertion invalidates cache immediately
-            test_a.write_text(
-                'class SvcATest { @Test void checksHealth() { get("/items"); } }\n',
-                encoding="utf-8",
-            )
-            errs = audit_mapped_tests(contract, repo)
-            self.assertTrue(any("no genuine assertions" in e for e in errs), errs)
-            self.assertEqual(audit_cache_stats(), {"hits": 2, "misses": 2})
-
-            # 5. Contract edit invalidates cache immediately
-            test_a.write_text(
-                'class SvcATest { @Test void checksHealth() { assertEquals(200, get("/items")); } }\n',
-                encoding="utf-8",
-            )
-            self.assertEqual(audit_mapped_tests(contract, repo), [])
-            contract.pack["behaviors"][0]["tests"] = ["SvcATest#missingMethod"]
-            errs2 = audit_mapped_tests(contract, repo)
-            self.assertTrue(any("not found" in e for e in errs2), errs2)
-        finally:
-            if old_env is None:
-                os.environ.pop("BP_AUDIT_CACHE_DIR", None)
-            else:
-                os.environ["BP_AUDIT_CACHE_DIR"] = old_env
 
     def test_gradle_worker_limits_and_runner_max_workers(self) -> None:
         old_env = {k: os.environ.get(k) for k in ("BP_GRADLE_MAX_WORKERS", "BP_GRADLE_NO_DAEMON", "BP_MAX_WORKERS")}
@@ -540,13 +440,9 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
                 # Attempt 1 discovers both http + kafka, but has a corpus schema error.
                 _write_full_contract(task.workdir, fid, include_kafka=True, valid_corpus=False)
                 return 0, "attempt 1 draft"
-            if attempts["n"] == 2:
-                # Attempt 2 drops kafka — early scope ratchet must block scope_shrinking!
-                _write_full_contract(task.workdir, fid, include_kafka=False, valid_corpus=True)
-                return 0, "attempt 2 dropped kafka"
-            # Attempt 3 keeps both http + kafka and fixes corpus schema.
+            # Attempt 2 keeps both http + kafka and fixes corpus schema using targeted repair prompt.
             _write_full_contract(task.workdir, fid, include_kafka=True, valid_corpus=True)
-            return 0, "attempt 3 restored both"
+            return 0, "attempt 2 fixed corpus"
 
         orch = Orchestrator(
             repo,
@@ -559,23 +455,8 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             ),
             contract_driver=CallbackDriver(contract_fn, name="mock-adopt"),
         )
-        # Stub only live baseline replay execution after check_contract so we test loop/prompt/ratchet cleanly.
         real_replay = orch._run_adopt_baseline_replay
-        seen_shrink = {"hit": False}
-
-        def wrapped_replay(state, wt, attempt):
-            # Trigger scope ratchet directly; short-circuit live JVM execution once scope passes.
-            shrink = orch._check_and_update_scope_ratchet(state, wt)
-            if shrink:
-                seen_shrink["hit"] = True
-                from factory.feedback import summarize_coverage_failure
-                return (
-                    "scope_shrinking",
-                    summarize_coverage_failure("scope_shrinking", errors=shrink, max_bytes=4096),
-                )
-            return None
-
-        orch._run_adopt_baseline_replay = wrapped_replay  # type: ignore[method-assign]
+        orch._run_adopt_baseline_replay = lambda state, wt, attempt: None  # type: ignore[method-assign]
         try:
             state = orch.run_adopt(source="src/main/java/com/acme/OrderApp.java")
         finally:
@@ -583,8 +464,7 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
 
         self.assertEqual(state.status, "waiting_human", state.last_error)
         self.assertEqual(state.escalation_reason, "chg_approval")
-        self.assertEqual(attempts["n"], 3)
-        self.assertTrue(seen_shrink["hit"], "expected early scope ratchet to block dropping kafka")
+        self.assertEqual(attempts["n"], 2)
 
         # Attempt 1 used full adopt.md discovery prompt.
         self.assertIn("# Factory Contract Discovery Task (ADOPT Mode)", prompts[0])
@@ -599,10 +479,6 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             self.assertIn("orders.created", repair_prompt)
             self.assertIn("`http`", repair_prompt)
             self.assertIn("`kafka`", repair_prompt)
-
-        # Persisted metadata captured preserved_interfaces early.
-        preserved = state.metadata.get("preserved_interfaces") or {}
-        self.assertEqual(set(preserved.get("locked_protocols") or ()), {"http", "kafka"})
 
 
 if __name__ == "__main__":

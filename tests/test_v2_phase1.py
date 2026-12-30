@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bpack.frozen import load_frozen_manifest_v2, write_frozen_manifest_v2
+from bpack.frozen import SuiteError, load_frozen_manifest_v2, write_frozen_manifest_v2
 from bpack.gate import ISOLATION_LOCAL_LABEL, _evaluate_suite_report_merge
 from bpack.protect import (
     build_change_partition_report,
@@ -185,9 +185,21 @@ class TestPhase1SchemaAndManifest(unittest.TestCase):
                     "com.acme.OrderServiceTest#createOrderSuccess",
                 ],
             )
+            self.assertEqual(
+                mf["executed_cases_baseline"],
+                [
+                    "com.acme.OrderServiceTest#createOrderDuplicate",
+                    "com.acme.OrderServiceTest#createOrderSuccess",
+                    "com.acme.OtherTest#ignored",
+                ],
+            )
             self.assertIn("src/test/java/com/acme/OrderServiceTest.java", mf["tier1_digests"])
             loaded = load_frozen_manifest_v2(root / "tests" / "frozen" / "manifest.json")
             self.assertEqual(loaded, mf)
+
+            # Fail-closed when freezing kind:test behaviors with 0 live executed_cases
+            with self.assertRaises(SuiteError):
+                write_frozen_manifest_v2(root, "001-order-core", pack, executed_cases=[])
 
 
 class TestPhase1GradleAndAdapter(unittest.TestCase):
@@ -260,9 +272,16 @@ class TestPhase1GradleAndAdapter(unittest.TestCase):
             ),
             passed=2, failed=0, errors=0, skipped=0,
         )
-        ok, errs = _evaluate_suite_report_merge(good, manifest)
+        ok, errs, note = _evaluate_suite_report_merge(good, manifest, require_manifest=True)
         self.assertTrue(ok)
         self.assertEqual(errs, [])
+        self.assertIn("manifest=verified", note)
+
+        # Missing manifest fails closed when require_manifest=True
+        ok_no_mf, errs_no_mf, note_no_mf = _evaluate_suite_report_merge(good, None, require_manifest=True)
+        self.assertFalse(ok_no_mf)
+        self.assertEqual(note_no_mf, "manifest=missing")
+        self.assertTrue(any("missing tests/frozen/manifest.json" in e for e in errs_no_mf))
 
         stale = SuiteExecutionReport(
             adapter="junit-gradle", command=("gradlew", "test"), exit_code=0,
@@ -271,7 +290,7 @@ class TestPhase1GradleAndAdapter(unittest.TestCase):
             cases=(NormalizedCaseResult("com.acme.FooTest#a", "passed"),),
             passed=1, failed=0, errors=0, skipped=0,
         )
-        ok2, errs2 = _evaluate_suite_report_merge(stale, manifest)
+        ok2, errs2, _ = _evaluate_suite_report_merge(stale, manifest, require_manifest=True)
         self.assertFalse(ok2)
         self.assertTrue(any("not fresh" in e for e in errs2))
         self.assertTrue(any("missing 1 frozen" in e for e in errs2))

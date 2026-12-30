@@ -29,7 +29,6 @@ from bpack.frozen import (
     generate,
     load_suite,
     run_suite,
-    strip_holdout_traces,
 )
 from bpack.gate import run_gate
 from tests.helpers import TempWorkspace, init_git_repo, write_sample_contract
@@ -172,16 +171,10 @@ class BpackCoreTests(unittest.TestCase):
         self.assertEqual(len(oqs), 1)
         self.assertIn("blank input", oqs[0]["question"])
 
-        # Resolve open question, strip holdout, freeze, verify tamper detection.
+        # Resolve open question, freeze, verify tamper detection and regression blocking.
         write_sample_contract(repo, "001-demo", include_holdout=True, open_question=None)
         chk = check_contracts(repo, ["001-demo"])
         self.assertEqual(chk["summary"]["errors"], 0)
-
-        holdout_out = self.tw.tmp / "private-holdout.jsonl"
-        stripped = strip_holdout_traces(fdir, holdout_out, require_holdout=True)
-        self.assertEqual(stripped["stripped_now"], 1)
-        self.assertNotIn("secret", (fdir / "corpus.jsonl").read_text(encoding="utf-8"))
-        self.assertIn("secret", holdout_out.read_text(encoding="utf-8"))
 
         boundary = yaml.safe_load((repo / "specs" / "systems" / "sample.boundary.yaml").read_text(encoding="utf-8"))
         pack = yaml.safe_load((fdir / "behaviors.yaml").read_text(encoding="utf-8"))
@@ -199,17 +192,14 @@ class BpackCoreTests(unittest.TestCase):
         with self.assertRaises(SuiteError):
             load_suite(suite_dir)
 
-        # Restore valid suite, overfit implementation, verify holdout gate fails with ZERO leakage.
+        # Restore valid suite, overfit TR-0001 only, verify frozen gate blocks regression on TR-0002.
         (suite_dir / "corpus.jsonl").write_text(orig_corpus, encoding="utf-8")
         (repo / "src" / "app.py").write_text("print('echo:hello')\n", encoding="utf-8")
-        gate_rep = run_gate(repo, features=["001-demo"], holdout=str(holdout_out))
+        gate_rep = run_gate(repo, features=["001-demo"])
         self.assertFalse(gate_rep.ok)
-        holdout_checks = [c for c in gate_rep.checks if c.name.startswith("holdout:")]
-        self.assertEqual(len(holdout_checks), 1)
-        self.assertFalse(holdout_checks[0].ok)
-        # Zero leakage: secret holdout input/output MUST NOT appear in gate output!
-        serialized = json.dumps(gate_rep.to_dict())
-        self.assertNotIn("secret", serialized)
+        frozen_checks = [c for c in gate_rep.checks if c.name.startswith("frozen:")]
+        self.assertEqual(len(frozen_checks), 1)
+        self.assertFalse(frozen_checks[0].ok)
 
     def test_audit_suite_change_blocks_comparator_loosening(self) -> None:
         repo = init_git_repo(self.tw.tmp / "audit-repo")

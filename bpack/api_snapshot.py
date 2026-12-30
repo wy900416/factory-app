@@ -28,9 +28,6 @@ _CLASS_HEADER_RE = re.compile(
     r"^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|sealed\s+|non-sealed\s+|static\s+)*"
     r"(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_$.<>]*)"
 )
-_TS_EXPORT_RE = re.compile(
-    r"^\s*export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|const|let|interface|type)\s+(.+?)\s*;?\s*$"
-)
 
 
 @dataclass(frozen=True)
@@ -136,52 +133,6 @@ def extract_class_signatures_javap(
             f"javap failed for {class_name}: {(proc.stderr or proc.stdout).strip()}"
         )
     return parse_javap_public(proc.stdout, class_name=class_name)
-
-
-def parse_ts_declaration(dts_text: str) -> list[str]:
-    """Parse TypeScript `.d.ts` exported declarations (Phase 3 extension)."""
-    exports: list[str] = []
-    for raw in dts_text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("//") or line.startswith("/*") or line.startswith("*"):
-            continue
-        m = _TS_EXPORT_RE.match(line)
-        if m:
-            norm = _normalize_ws(line)
-            exports.append(norm)
-    return sorted(dict.fromkeys(exports))
-
-
-def extract_ts_signatures_tsc(
-    tsconfig_path: str | Path,
-    out_dir: str | Path,
-    *,
-    tsc_bin: str = "tsc",
-) -> dict[str, list[str]]:
-    """Invoke `tsc --declaration --emitDeclarationOnly` and return exported signatures per `.d.ts`."""
-    dest = Path(out_dir).resolve()
-    dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        [
-            tsc_bin,
-            "-p", str(Path(tsconfig_path).resolve()),
-            "--declaration",
-            "--emitDeclarationOnly",
-            "--outDir", str(dest),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"tsc declaration emit failed: {(proc.stderr or proc.stdout).strip()}")
-    result: dict[str, list[str]] = {}
-    for dts in sorted(dest.rglob("*.d.ts")):
-        rel = dts.relative_to(dest).as_posix()
-        result[rel] = parse_ts_declaration(dts.read_text(encoding="utf-8"))
-    return result
 
 
 def filter_skeleton_java_files(changed_files: Iterable[str]) -> list[str]:

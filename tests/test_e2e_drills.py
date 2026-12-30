@@ -925,7 +925,6 @@ class Phase3EndToEndDrillTests(unittest.TestCase):
         check_names = {c["name"] for c in gate_data["checks"]}
         self.assertIn("protect", check_names)
         self.assertIn(f"check:{done['feature_id']}", check_names)
-        self.assertIn(f"reconcile:{done['feature_id']}", check_names)
         self.assertIn("frozen:settlement.worker@1", check_names)
 
         # Cleanup workspaces

@@ -1,11 +1,11 @@
-"""Unit tests for factory.drivers (env filtering, headless, script, fail-closed bwrap)."""
+"""Unit tests for factory.drivers (env filtering, headless, script)."""
 
 from __future__ import annotations
 
 import sys
 import unittest
 
-from factory.drivers.base import AgentTask, SandboxError, ToolPolicy, filter_env, wrap_with_bwrap
+from factory.drivers.base import AgentTask, ToolPolicy, filter_env
 from factory.drivers.copilot_headless import CopilotHeadlessDriver
 from factory.drivers.grok_headless import GrokHeadlessDriver
 from factory.drivers.mock import ScriptDriver
@@ -21,32 +21,13 @@ class DriverTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tw.cleanup()
 
-    def test_filter_env_and_bwrap_wrapper(self) -> None:
+    def test_filter_env(self) -> None:
         env = filter_env(
             {"EXTRA": "1"},
             allowlist=("PATH",),
             base_env={"PATH": "/usr/bin", "SECRET_LEAK": "nope"},
         )
         self.assertEqual(env, {"PATH": "/usr/bin", "EXTRA": "1"})
-        (self.wd / "specs").mkdir()
-        secret_runs = self.tw.tmp / "secret-runs"
-        secret_runs.mkdir()
-        wrapped = wrap_with_bwrap(
-            ["echo", "hi"],
-            self.wd,
-            ("specs",),
-            masked_paths=(str(secret_runs),),
-            bwrap_binary="/usr/bin/bwrap",
-        )
-        self.assertEqual(wrapped[0], "/usr/bin/bwrap")
-        self.assertIn("--ro-bind", wrapped)
-        self.assertIn(str((self.wd / "specs").resolve()), wrapped)
-        self.assertIn("--tmpfs", wrapped)
-        self.assertIn(str(secret_runs.resolve()), wrapped)
-
-        # Fail-closed when bwrap binary is missing.
-        with self.assertRaises(SandboxError):
-            wrap_with_bwrap(["echo", "hi"], self.wd, bwrap_binary="")
 
     def test_copilot_grok_and_script_drivers(self) -> None:
         cp_script = self.tw.tmp / "fake_copilot.py"
@@ -122,8 +103,8 @@ class DriverTests(unittest.TestCase):
         self.assertIn("env_keys:", joined)
         self.assertIn("[copilot-headless] stdout (tail):", joined)
         transcript = t_path.read_text(encoding="utf-8")
+        self.assertIn("# driver: copilot-headless", transcript)
         self.assertIn("# command:", transcript)
-        self.assertIn("# sandbox: none", transcript)
         self.assertIn("# env_keys:", transcript)
         self.assertIn("# prompt_chars: 18", transcript)
 

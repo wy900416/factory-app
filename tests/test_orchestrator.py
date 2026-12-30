@@ -1,4 +1,4 @@
-"""End-to-end orchestrator tests against real bundled bpack (ADOPT, L2 rollback, holdout, stuck loop)."""
+"""End-to-end orchestrator tests against real bundled bpack (ADOPT, L2 rollback, convergence, stuck loop)."""
 
 from __future__ import annotations
 
@@ -21,8 +21,6 @@ class OrchestratorTests(unittest.TestCase):
     def _cfg(
         self,
         *,
-        holdout: bool = False,
-        require_holdout: bool = False,
         deliver: str = "branch",
         stuck: int = 3,
     ) -> FactoryConfig:
@@ -32,8 +30,6 @@ class OrchestratorTests(unittest.TestCase):
             deliver=deliver,
             budgets=BudgetsConfig(contract_attempts=3, coding_attempts=6, stuck_repeat_limit=stuck),
             policy=PolicyConfig(
-                holdout=holdout,
-                require_holdout=require_holdout,
                 verify_discriminating=False,
             ),
         )
@@ -89,12 +85,13 @@ class OrchestratorTests(unittest.TestCase):
                 beh.write_text(beh.read_text(encoding="utf-8") + "# hack\n", encoding="utf-8")
                 return 0, "tampered"
             if attempts["n"] == 2:
-                # Attempt 2: overfit public trace TR-0001 (must fail real bpack holdout!).
+                # Attempt 2: hardcode TR-0001 only (must fail real bp gate on TR-0002!).
                 self.assertIn("ROLLED BACK", task.prompt)
                 (task.workdir / "src" / "app.py").write_text("print('echo:hello')\n", encoding="utf-8")
                 return 0, "hardcoded"
-            # Attempt 3: general implementation (passes real bp gate + holdout!).
-            self.assertIn("Holdout Verification Failed", task.prompt)
+            # Attempt 3: general implementation (passes real bp gate!).
+            self.assertIn("## Gate Feedback", task.prompt)
+            self.assertIn("TR-0002", task.prompt)
             (task.workdir / "src" / "app.py").write_text(
                 "import sys\nprint(f'echo:{sys.argv[1]}')\n", encoding="utf-8"
             )
@@ -102,7 +99,7 @@ class OrchestratorTests(unittest.TestCase):
 
         orch = Orchestrator(
             self.repo,
-            self._cfg(holdout=True, require_holdout=True, deliver="branch"),
+            self._cfg(deliver="branch"),
             contract_driver=CallbackDriver(contract_fn, name="mock-contract"),
             coding_driver=CallbackDriver(coding_fn, name="mock-coding"),
         )
@@ -115,7 +112,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(done.status, "delivered", done.last_error)
         self.assertEqual(done.protected_violations, 1)
         self.assertEqual(done.coding_attempts, 3)
-        self.assertEqual(done.holdout_count, 1)
         self.assertEqual(done.delivery_ref, f"factory/{done.run_id}")
         # Verify single-stage git ancestry: candidate -> contract -> base.
         self.assertEqual(git(self.repo, "rev-parse", f"{done.candidate_commit}^").stdout.strip(), done.contract_commit)
@@ -136,7 +132,7 @@ class OrchestratorTests(unittest.TestCase):
 
         orch = Orchestrator(
             self.repo,
-            self._cfg(holdout=False, stuck=3),
+            self._cfg(stuck=3),
             contract_driver=CallbackDriver(contract_fn, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="k"),
         )

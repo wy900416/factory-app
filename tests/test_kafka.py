@@ -615,7 +615,6 @@ class TestKafkaDownstreamAndUpstream(unittest.TestCase):
             self.assertTrue(report.ok, json.dumps(report.to_dict(), indent=2))
             check_names = {c.name for c in report.checks}
             self.assertIn("check:001-order-worker", check_names)
-            self.assertIn("reconcile:001-order-worker", check_names)
             self.assertIn("frozen:order.worker@1", check_names)
 
     def test_validation_and_reconcile_errors_for_kafka(self) -> None:

@@ -160,6 +160,14 @@ def detect_affected_gradle_modules(repo_root: str | Path, changed_files: Sequenc
     return sorted(tasks)
 
 
+def _has_existing_contract_draft(wt: Path, feature_id: str) -> bool:
+    fdir = wt / "specs" / feature_id
+    if (fdir / "behaviors.yaml").is_file() or (fdir / "runner.yaml").is_file():
+        return True
+    systems_dir = wt / "specs" / "systems"
+    return systems_dir.is_dir() and any(systems_dir.glob("*.yaml"))
+
+
 def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
     """Return `(has_trace_behaviors, needs_test_adapter)` for `specs/<feature_id>`."""
     fdir = wt / "specs" / feature_id
@@ -651,8 +659,37 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def _format_established_scope_markdown(self, wt: Path, feature_id: str, state: RunState) -> str:
-        del wt, feature_id, state
-        return ""
+        del state
+        lines = ["## Established Interface & Contract Inventory", ""]
+        systems_dir = wt / "specs" / "systems"
+        if systems_dir.is_dir():
+            for b_file in sorted(systems_dir.glob("*.yaml")):
+                try:
+                    b_doc = yaml.safe_load(b_file.read_text(encoding="utf-8")) or {}
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(b_doc, dict):
+                    continue
+                faces = b_doc.get("faces") or {}
+                if not isinstance(faces, dict):
+                    continue
+                for face in faces.get("upstream") or []:
+                    if not isinstance(face, dict):
+                        continue
+                    proto = str(face.get("protocol") or "").strip().lower()
+                    ops = [str(o).strip() for o in (face.get("operations") or []) if str(o).strip()]
+                    if proto:
+                        lines.append(f"- Protocol `{proto}`: {', '.join(ops) if ops else '(none)'}")
+        beh_path = wt / "specs" / feature_id / "behaviors.yaml"
+        if beh_path.is_file():
+            try:
+                pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+                for beh in (pack.get("behaviors") or []) if isinstance(pack, dict) else []:
+                    if isinstance(beh, dict) and beh.get("id"):
+                        lines.append(f"- Behavior `{beh['id']}`: {beh.get('title', '')}")
+            except Exception:  # noqa: BLE001
+                pass
+        return "\n".join(lines) + "\n"
 
     def _run_adopt_contract_loop(self, state: RunState, wt: Path) -> RunState:
         assert state.feature_id is not None and state.source_path is not None

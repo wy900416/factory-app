@@ -596,9 +596,7 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def test_static_assertion_auditor_and_fresh_xml_checks(self) -> None:
-        from bpack.test_adapter import audit_mapped_tests
-
+    def test_fresh_xml_and_missing_mapped_method_checks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._setup_spring_project(root)
@@ -642,63 +640,22 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            # 1. Smoke/tautology test `contextLoads` + `@Disabled` test + mismatched operation test all fail audit!
-            _write_behaviors([
-                {
-                    "id": "BEH-SMOKE", "title": "smoke", "requirements": ["FR-1"],
-                    "verifier": "test-adapter", "operation": "GET /orders/{id}",
-                    "tests": ["OrderFlowIT#contextLoads"],
-                    "given": "g", "when": "w", "then": "t", "since": 1,
-                },
-                {
-                    "id": "BEH-DISABLED", "title": "disabled", "requirements": ["FR-2"],
-                    "verifier": "test-adapter", "operation": "POST /orders/cancel",
-                    "tests": ["OrderFlowIT#disabledCancelTest"],
-                    "given": "g", "when": "w", "then": "t", "since": 1,
-                },
-                {
-                    "id": "BEH-MISMATCH", "title": "wrong test for cancel", "requirements": ["FR-3"],
-                    "verifier": "test-adapter", "operation": "POST /orders/cancel",
-                    "tests": ["OrderFlowIT#shouldGetOrder"],
-                    "given": "g", "when": "w", "then": "t", "since": 1,
-                },
-            ])
-            c_bad = load_contract(root, fdir)
-            assert c_bad is not None and not c_bad.errors
-            errs = audit_mapped_tests(c_bad, root)
-            joined = "\n".join(errs)
-            self.assertIn("BEH-SMOKE", joined)
-            self.assertIn("no genuine assertions", joined)
-            self.assertIn("BEH-DISABLED", joined)
-            self.assertIn("disabled/skipped", joined)
-            self.assertIn("BEH-MISMATCH", joined)
-            self.assertIn("POST /orders/cancel", joined)
-
-            # 2. Valid helper-assertion & Kafka-anchor mappings pass static audit,
-            #    but fail dynamic execution if XML is stale or omits a mapped method!
             valid_behs = [
                 {
                     "id": "BEH-GET", "title": "get", "requirements": ["FR-1"],
-                    "verifier": "test-adapter", "operation": "GET /orders/{id}",
-                    "tests": ["com.example.orders.OrderFlowIT#shouldGetOrder"],
-                    "given": "g", "when": "w", "then": "t", "since": 1,
+                    "evidence": {"kind": "test", "tests": ["com.example.orders.OrderFlowIT#shouldGetOrder"]},
                 },
                 {
                     "id": "BEH-CANCEL", "title": "cancel", "requirements": ["FR-2"],
-                    "verifier": "test-adapter", "operation": "POST /orders/cancel",
-                    "tests": ["OrderFlowIT#shouldCancelOrder"],
-                    "given": "g", "when": "w", "then": "t", "since": 1,
+                    "evidence": {"kind": "test", "tests": ["OrderFlowIT#shouldCancelOrder"]},
                 },
                 {
                     "id": "BEH-KAFKA", "title": "kafka", "requirements": ["FR-3"],
-                    "verifier": "test-adapter", "operation": "orders.inbound",
-                    "tests": ["OrderFlowIT#shouldSettleInboundKafka"],
-                    "given": "g", "when": "w", "then": "t", "since": 1,
+                    "evidence": {"kind": "test", "tests": ["OrderFlowIT#shouldSettleInboundKafka"]},
                 },
             ]
             _write_behaviors(valid_behs, env_mode="omit_cancel")
             c_omit = load_contract(root, fdir)
-            self.assertEqual(audit_mapped_tests(c_omit, root), [])
             rep_omit = run_test_adapter(c_omit, root)
             self.assertFalse(rep_omit.ok)
             self.assertTrue(any("shouldCancelOrder" in e for e in rep_omit.missing_mapped_tests))
@@ -707,7 +664,7 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
             _write_behaviors(valid_behs, env_mode="stale_noop")
             rep_stale = run_test_adapter(load_contract(root, fdir), root)
             self.assertFalse(rep_stale.ok)
-            self.assertIn("fresh JUnit XML", rep_stale.detail)
+            self.assertIn("fresh", rep_stale.detail.lower())
 
             # Fresh complete run passes all 3 mapped behaviors!
             _write_behaviors(valid_behs, env_mode="all")
@@ -715,7 +672,7 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
             self.assertTrue(rep_ok.ok, rep_ok.detail)
             self.assertEqual(rep_ok.verified_behaviors, ("BEH-GET", "BEH-CANCEL", "BEH-KAFKA"))
 
-    def test_factory_adopt_pure_test_adapter_rejects_vacuous_and_delivers_valid(self) -> None:
+    def test_factory_adopt_pure_test_adapter_rejects_unexecuted_and_delivers_valid(self) -> None:
         from factory.config import BudgetsConfig, FactoryConfig, PolicyConfig
         from factory.drivers.mock import CallbackDriver
         from factory.orchestrator import Orchestrator
@@ -759,9 +716,9 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
                     encoding="utf-8",
                 )
                 fdir = task.workdir / "specs" / fid
-                # Attempt 1 tries to cheat with `contextLoads`; Attempt 2 maps real asserting IT methods!
+                # Attempt 1 maps a non-existent/unexecuted method (`disabledCancelTest`); Attempt 2 maps real executed IT method!
                 cancel_test = (
-                    "OrderFlowIT#contextLoads"
+                    "OrderFlowIT#disabledCancelTest"
                     if attempt == 1
                     else "OrderFlowIT#shouldCancelOrder"
                 )
@@ -772,30 +729,20 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
                         "behaviors": [
                             {
                                 "id": "BEH-GET", "title": "get order", "requirements": ["FR-001"],
-                                "verifier": "test-adapter", "operation": "GET /orders/{id}",
-                                "tests": ["OrderFlowIT#shouldGetOrder"],
-                                "given": "order exists", "when": "GET /orders/42", "then": "returns 42",
-                                "since": 1,
+                                "evidence": {"kind": "test", "tests": ["OrderFlowIT#shouldGetOrder"]},
                             },
                             {
                                 "id": "BEH-CANCEL", "title": "cancel order", "requirements": ["FR-002"],
-                                "verifier": "test-adapter", "operation": "POST /orders/cancel",
-                                "tests": [cancel_test],
-                                "given": "order active", "when": "POST /orders/cancel", "then": "cancels order",
-                                "since": 1,
+                                "evidence": {"kind": "test", "tests": [cancel_test]},
                             },
                             {
                                 "id": "BEH-KAFKA", "title": "settle inbound kafka", "requirements": ["FR-003"],
-                                "verifier": "test-adapter", "operation": "orders.inbound",
-                                "tests": ["OrderFlowIT#shouldSettleInboundKafka"],
-                                "given": "inbound event", "when": "consumed", "then": "status SETTLED",
-                                "since": 1,
+                                "evidence": {"kind": "test", "tests": ["OrderFlowIT#shouldSettleInboundKafka"]},
                             },
                         ],
                     }),
                     encoding="utf-8",
                 )
-                # Notice: 0 corpus traces (pure `verifier: test-adapter`) and NO runnable fat JAR!
                 (fdir / "corpus.jsonl").write_text("", encoding="utf-8")
                 (fdir / "runner.yaml").write_text(
                     yaml.safe_dump({
@@ -818,14 +765,13 @@ class TestExplicitMappedIntegrationTestBehaviors(unittest.TestCase):
             done = orch.run_adopt(source=".", auto_approve=True)
             self.assertEqual(done.status, "delivered", done.last_error)
             self.assertEqual(len(prompts), 2)
-            self.assertIn("no genuine assertions", prompts[1])
-            self.assertTrue(done.metadata["coverage_summary"]["coverage_complete"])
+            self.assertIn("disabledCancelTest", prompts[1])
 
             git(repo, "checkout", "factory/integration")
+            self.assertTrue((repo / "tests" / "frozen" / "manifest.json").is_file())
             gate_rep = run_gate(repo, features=(str(done.feature_id),))
             self.assertTrue(gate_rep.ok, [(c.name, c.detail, c.errors) for c in gate_rep.checks if not c.ok])
             self.assertTrue(gate_rep.tests_passed)
-            self.assertTrue(gate_rep.coverage_complete)
         finally:
             tw.cleanup()
 

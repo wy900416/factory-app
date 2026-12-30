@@ -200,11 +200,29 @@ def _parse_budgets(raw: Any) -> BudgetsConfig:
     )
 
 
+_KNOWN_POLICY_KEYS: frozenset[str] = frozenset({
+    "protected_extra",
+    "tier1_extra",
+    "tier2_paths",
+    "skeleton_max_lines",
+    "skeleton_max_files",
+    "sandbox_runner",
+    "env_allowlist",
+    "verify_discriminating",
+    "gradle_max_workers",
+    "gradle_no_daemon",
+    "runner_max_workers",
+})
+
+
 def _parse_policy(raw: Any) -> PolicyConfig:
     if raw is None:
         return PolicyConfig()
     if not isinstance(raw, dict):
         raise ConfigError("policy: must be a mapping")
+    unknown = sorted(set(str(k) for k in raw) - _KNOWN_POLICY_KEYS)
+    if unknown:
+        raise ConfigError(f"policy: unknown or removed v1 option(s): {', '.join(unknown)}")
     extra_raw = raw.get("protected_extra") or []
     if not isinstance(extra_raw, list):
         raise ConfigError("policy.protected_extra: must be a list of relative paths")

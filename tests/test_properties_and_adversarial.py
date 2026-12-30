@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory.config import BudgetsConfig, DriversConfig, FactoryConfig, PolicyConfig
-from factory.drivers.base import SandboxError, wrap_with_bwrap
 from factory.drivers.mock import CallbackDriver
 from factory.gate import GateExecutionError, GateReport
 from factory.orchestrator import Orchestrator
@@ -28,8 +27,6 @@ class PropertyAndAdversarialTests(unittest.TestCase):
     def _cfg(
         self,
         *,
-        holdout: bool = False,
-        require_holdout: bool = False,
         verify_discriminating: bool = False,
         coding_attempts: int = 3,
         contract_attempts: int = 3,
@@ -46,23 +43,16 @@ class PropertyAndAdversarialTests(unittest.TestCase):
                 stuck_repeat_limit=3,
             ),
             policy=PolicyConfig(
-                holdout=holdout,
-                require_holdout=require_holdout,
                 verify_discriminating=verify_discriminating,
             ),
         )
 
     # ------------------------------------------------------------------
-    # Adversarial 1: Fail-Closed (holdout missing, empty gate, gate error)
+    # Adversarial 1: Fail-Closed (empty gate, gate error)
     # ------------------------------------------------------------------
     def test_adversarial_1_fail_closed_never_delivers(self) -> None:
         req = self.tw.tmp / "request.md"
         req.write_text("# Echo\n\nEcho arg.\n", encoding="utf-8")
-
-        def contract_fn_with_holdout(task):
-            fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
-            write_sample_contract(task.workdir, fid, include_holdout=True)
-            return 0, "ok"
 
         def contract_fn_no_holdout(task):
             fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
@@ -75,35 +65,11 @@ class PropertyAndAdversarialTests(unittest.TestCase):
             )
             return 0, "ok"
 
-        # Case 1A: Holdout file disappears before VERIFY -> MUST escalate fail-closed, never deliver.
-        holdout_to_delete: dict[str, Path] = {}
-
-        def coding_delete_holdout(task):
-            coding_fn(task)
-            if "path" in holdout_to_delete and holdout_to_delete["path"].is_file():
-                holdout_to_delete["path"].unlink()
-            return 0, "ok"
-
-        orch = Orchestrator(
-            self.repo,
-            self._cfg(holdout=True, require_holdout=True, coding_attempts=2),
-            contract_driver=CallbackDriver(contract_fn_with_holdout, name="c"),
-            coding_driver=CallbackDriver(coding_delete_holdout, name="code"),
-        )
-        waiting = orch.run_request(req)
-        self.assertEqual(waiting.status, "waiting_human")
-        holdout_to_delete["path"] = orch.store.holdout_dir(waiting.run_id) / "holdout.jsonl"
-        orch.approve(waiting.run_id, accept_chg=True)
-        done = orch.resume(waiting.run_id)
-        self.assertEqual(done.status, "escalated")
-        self.assertEqual(done.escalation_reason, "holdout_missing")
-        self.assertIsNone(done.delivery_ref)
-
         # Case 1B: Empty GateReport checks -> MUST escalate, never deliver.
         repo2 = init_git_repo(self.tw.tmp / "repo2")
         orch2 = Orchestrator(
             repo2,
-            self._cfg(holdout=False, require_holdout=False, coding_attempts=2),
+            self._cfg(coding_attempts=2),
             contract_driver=CallbackDriver(contract_fn_no_holdout, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="code"),
         )
@@ -121,7 +87,7 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         repo3 = init_git_repo(self.tw.tmp / "repo3")
         orch3 = Orchestrator(
             repo3,
-            self._cfg(holdout=False, require_holdout=False, coding_attempts=1),
+            self._cfg(coding_attempts=1),
             contract_driver=CallbackDriver(contract_fn_no_holdout, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="code"),
         )
@@ -146,7 +112,7 @@ class PropertyAndAdversarialTests(unittest.TestCase):
 
         orch = Orchestrator(
             self.repo,
-            self._cfg(holdout=False, coding_attempts=2),
+            self._cfg(coding_attempts=2),
             contract_driver=CallbackDriver(contract_fn, name="c"),
             coding_driver=CallbackDriver(lambda t: (0, "noop"), name="code"),
         )
@@ -184,24 +150,21 @@ class PropertyAndAdversarialTests(unittest.TestCase):
             ws.commit_candidate(repo2, "run-empty", contract_commit=base_sha)
 
     # ------------------------------------------------------------------
-    # Adversarial 3: Physical isolation & fail-closed bwrap
+    # Adversarial 3: Physical state isolation & masked external runs dir
     # ------------------------------------------------------------------
-    def test_adversarial_3_physical_isolation_and_bwrap_fail_closed(self) -> None:
+    def test_adversarial_3_physical_isolation_and_masked_runs(self) -> None:
         req = self.tw.tmp / "request.md"
         req.write_text("# Echo\n\nEcho arg.\n", encoding="utf-8")
 
         def contract_fn(task):
             fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
-            write_sample_contract(task.workdir, fid, include_holdout=True)
+            write_sample_contract(task.workdir, fid, include_holdout=False)
             return 0, "ok"
 
         seen_masked: list[str] = []
 
         def coding_fn(task):
             seen_masked.extend(task.tool_policy.masked_paths)
-            # Coding agent's corpus.jsonl must NEVER contain the holdout trace!
-            corpus_text = (task.workdir / "specs" / "001-echo" / "corpus.jsonl").read_text(encoding="utf-8")
-            self.assertNotIn("secret", corpus_text)
             (task.workdir / "src" / "app.py").write_text(
                 "import sys\nprint(f'echo:{sys.argv[1]}')\n", encoding="utf-8"
             )
@@ -209,7 +172,7 @@ class PropertyAndAdversarialTests(unittest.TestCase):
 
         orch = Orchestrator(
             self.repo,
-            self._cfg(holdout=True, require_holdout=True),
+            self._cfg(),
             contract_driver=CallbackDriver(contract_fn, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="code"),
         )
@@ -218,35 +181,16 @@ class PropertyAndAdversarialTests(unittest.TestCase):
         done = orch.resume(waiting.run_id)
         self.assertEqual(done.status, "delivered", done.last_error)
 
-        # ZERO holdout / transcript / contract-ws / .factory files inside target repo!
+        # ZERO transcript / contract-ws / .factory files inside target repo!
         self.assertFalse((self.repo / ".factory").exists())
         for p in self.repo.rglob("*"):
             if ".git" in p.parts:
                 continue
-            self.assertNotIn("holdout", p.name.lower())
             self.assertNotIn("transcript", p.name.lower())
             self.assertNotEqual(p.name, "contract-ws")
 
-        # Coding-Agent policy masks the external runs dir containing holdout & transcripts.
+        # Coding-Agent policy masks the external runs dir containing transcripts.
         self.assertIn(str((orch.store.state_base / "runs").resolve()), seen_masked)
-
-        # bwrap must fail closed when unavailable.
-        with patch("factory.drivers.base.shutil.which", return_value=None):
-            with self.assertRaises(SandboxError):
-                wrap_with_bwrap(["echo", "hi"], self.repo)
-
-        # Verify bwrap command masks external FACTORY_STATE_DIR/runs when binary exists.
-        fake_runs = orch.store.state_base / "runs"
-        fake_runs.mkdir(parents=True, exist_ok=True)
-        argv = wrap_with_bwrap(
-            ["echo", "hi"],
-            orch.store.workspaces_dir / "ws",
-            ("specs",),
-            masked_paths=orch.store.masked_paths_for_agent(),
-            bwrap_binary="/usr/bin/bwrap",
-        )
-        idx = argv.index(str(fake_runs.resolve()))
-        self.assertEqual(argv[idx - 1], "--tmpfs")
 
     # ------------------------------------------------------------------
     # Adversarial 4: Open questions block --accept-chg & partial answers
@@ -275,7 +219,7 @@ class PropertyAndAdversarialTests(unittest.TestCase):
 
         orch = Orchestrator(
             self.repo,
-            self._cfg(holdout=False),
+            self._cfg(),
             contract_driver=CallbackDriver(contract_fn, name="c"),
             coding_driver=CallbackDriver(lambda t: (0, "ok"), name="code"),
         )
@@ -390,7 +334,7 @@ class PropertyAndAdversarialTests(unittest.TestCase):
 
         orch = Orchestrator(
             self.repo,
-            self._cfg(holdout=False, coding_attempts=1),
+            self._cfg(coding_attempts=1),
             contract_driver=CallbackDriver(contract_fn, name="c"),
             coding_driver=CallbackDriver(coding_fn, name="code"),
         )

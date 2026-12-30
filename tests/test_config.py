@@ -32,7 +32,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.bp_home, Path("/opt/bp").resolve())
         self.assertEqual(cfg.bp_commit, "abc1234")
         self.assertEqual(cfg.deliver, "branch")
-        self.assertFalse(cfg.policy.holdout)
+        self.assertEqual(cfg.policy.tier2_paths, ("src/test", "test", "tests"))
         self.assertIn(".factory/runs/", (repo / ".gitignore").read_text(encoding="utf-8"))
         # Calling init again without force must fail.
         with self.assertRaises(ConfigError):

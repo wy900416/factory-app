@@ -179,8 +179,18 @@ def _export_git_tree(repo_root: Path, rev: str, dest: Path) -> None:
                     target.chmod(0o755)
 
 
-def _evaluate_suite_report_merge(suite_rep, manifest: dict | None) -> tuple[bool, list[str]]:
-    """Evaluate a normalized `SuiteExecutionReport` under `mode: merge`."""
+def _evaluate_suite_report_merge(
+    suite_rep,
+    manifest: dict | None,
+    *,
+    require_manifest: bool = False,
+) -> tuple[bool, list[str], str]:
+    """Evaluate a normalized `SuiteExecutionReport` under `mode: merge`.
+
+    Fails closed when `require_manifest=True` (any `evidence.kind == 'test'` behavior)
+    and `tests/frozen/manifest.json` is absent or invalid, rather than silently skipping.
+    Returns `(ok, errors, baseline_note)`.
+    """
     errors: list[str] = []
     if not suite_rep.compile_ok:
         errors.append("compilation failed (compile_ok=False)")
@@ -190,29 +200,40 @@ def _evaluate_suite_report_merge(suite_rep, manifest: dict | None) -> tuple[bool
         errors.append(f"test command exited with {suite_rep.exit_code}")
     if suite_rep.failed > 0 or suite_rep.errors > 0:
         errors.append(f"{suite_rep.failed} failed, {suite_rep.errors} error(s)")
-    executed_set = set(suite_rep.executed_cases)
-    if manifest is not None:
-        baseline = list(manifest.get("executed_cases_baseline") or [])
-        expanded: list[str] = []
-        for info in (manifest.get("mapped_behaviors") or {}).values():
-            if isinstance(info, dict):
-                expanded.extend(str(c) for c in (info.get("expanded_cases") or []))
-        required = sorted(set(expanded))
-        missing = [cid for cid in required if cid not in executed_set]
-        if missing:
-            errors.append(f"missing {len(missing)} frozen expanded_case(s): {missing[0]}")
-        if baseline and len(executed_set) < len(baseline):
+
+    if manifest is None:
+        if require_manifest:
             errors.append(
-                f"executed_cases count regressed ({len(executed_set)} < baseline {len(baseline)})"
+                "missing tests/frozen/manifest.json for `kind: test` behaviors (fail-closed; run `bp freeze`)"
             )
-        req_set = set(required)
-        skipped_mapped = [
-            c.case_id for c in suite_rep.cases
-            if c.case_id in req_set and c.status == "skipped"
-        ]
-        if skipped_mapped:
-            errors.append(f"mapped test(s) skipped: {', '.join(skipped_mapped)}")
-    return (not errors), errors
+            return False, errors, "manifest=missing"
+        return (not errors), errors, "manifest=not-required"
+
+    executed_set = set(suite_rep.executed_cases)
+    baseline = list(manifest.get("executed_cases_baseline") or [])
+    expanded: list[str] = []
+    for info in (manifest.get("mapped_behaviors") or {}).values():
+        if isinstance(info, dict):
+            expanded.extend(str(c) for c in (info.get("expanded_cases") or []))
+    required = sorted(set(expanded))
+    if require_manifest and not required:
+        errors.append("manifest.json contains 0 expanded mapped test cases (fail-closed)")
+    missing = [cid for cid in required if cid not in executed_set]
+    if missing:
+        errors.append(f"missing {len(missing)} frozen expanded_case(s): {missing[0]}")
+    if baseline and len(executed_set) < len(baseline):
+        errors.append(
+            f"executed_cases count regressed ({len(executed_set)} < baseline {len(baseline)})"
+        )
+    req_set = set(required)
+    skipped_mapped = [
+        c.case_id for c in suite_rep.cases
+        if c.case_id in req_set and c.status == "skipped"
+    ]
+    if skipped_mapped:
+        errors.append(f"mapped test(s) skipped: {', '.join(skipped_mapped)}")
+    note = f"manifest=verified({len(required)} mapped, {len(executed_set)}/{len(baseline)} suite cases)"
+    return (not errors), errors, note
 
 
 def _src_main_diff_stats(repo: Path, base: str, head: str) -> tuple[list[str], int]:
@@ -517,7 +538,11 @@ def _run_gate_on_root(
                     manifest_v2 = None
 
             if mode == "merge":
-                merge_ok, merge_errs = _evaluate_suite_report_merge(suite_rep, manifest_v2)
+                merge_ok, merge_errs, mf_note = _evaluate_suite_report_merge(
+                    suite_rep,
+                    manifest_v2,
+                    require_manifest=has_adapter_behs,
+                )
                 case_errs = [
                     f"{c.classname}.{c.name}: {c.detail}"
                     for c in ta_rep.cases
@@ -530,7 +555,7 @@ def _run_gate_on_root(
                 checks.append(GateCheck(
                     name=f"test-adapter:{feature_id}",
                     ok=ta_ok,
-                    detail=ta_rep.detail,
+                    detail=f"{ta_rep.detail} [{mf_note}]",
                     errors=tuple(dict.fromkeys(combined_ta_errs)),
                 ))
             else:

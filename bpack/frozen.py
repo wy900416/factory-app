@@ -231,7 +231,7 @@ def load_suite(path: str | Path) -> Suite:
             continue
         row_verifier = str(row.get("verifier") or "trace").strip().lower()
         if row_verifier == "test-adapter":
-            expected_tests = {f"test:{str(t).strip()}" for t in (behavior.get("tests") or [])}
+            expected_tests = {f"test:{str(t).strip()}" for t in _behavior_tests(behavior)}
             if row["trace"] not in expected_tests:
                 errors.append(f"{where}: mapped test case {row['trace']!r} is not declared in behavior {row['behavior']!r}")
                 continue
@@ -466,16 +466,38 @@ def write_frozen_manifest_v2(
     extra_tier1_files: Sequence[str] = (),
     out_path: str | Path | None = None,
 ) -> dict:
-    """Write v2 `tests/frozen/manifest.json` with expanded cases and Tier-1 SHA-256 digests."""
+    """Write v2 `tests/frozen/manifest.json` with expanded cases and Tier-1 SHA-256 digests.
+
+    `executed_cases_baseline` records the actual live `executed_cases` observed
+    at freeze time (never self-referentially copied from `expanded_cases`).
+    Fails closed if `kind: test` behaviors exist but `executed_cases` is empty
+    or any mapped behavior expands to 0 live executed test methods.
+    """
     repo = Path(root).resolve()
+    live_baseline = sorted(dict.fromkeys(str(c).strip() for c in executed_cases if str(c).strip()))
     mapped = expand_behavior_cases(
         pack,
-        executed_cases=executed_cases,
+        executed_cases=live_baseline,
         inventory_cases=inventory_cases,
     )
-    all_expanded = sorted(
-        {cid for info in mapped.values() for cid in info.get("expanded_cases") or ()}
-    )
+    if mapped:
+        if not live_baseline:
+            raise SuiteError([
+                f"{feature}: cannot freeze `kind: test` behaviors without non-empty live `executed_cases` (fail-closed)"
+            ])
+        live_set = set(live_baseline)
+        freeze_errors: list[str] = []
+        for bid, info in sorted(mapped.items()):
+            exp = info.get("expanded_cases") or []
+            if not exp:
+                freeze_errors.append(f"{bid}: selectors {info.get('selectors')} matched 0 executed test methods")
+            else:
+                unexecuted = [c for c in exp if c not in live_set]
+                if unexecuted:
+                    freeze_errors.append(f"{bid}: expanded test method(s) did not execute at freeze: {unexecuted}")
+        if freeze_errors:
+            raise SuiteError(freeze_errors)
+
     digests: dict[str, str] = {}
     for info in mapped.values():
         for sel in info.get("selectors") or ():
@@ -498,7 +520,7 @@ def write_frozen_manifest_v2(
         "pack": f"{pack.get('pack', '')}@{pack.get('version', '')}",
         "contract_commit_base": contract_commit_base,
         "mapped_behaviors": mapped,
-        "executed_cases_baseline": sorted(dict.fromkeys(all_expanded or list(executed_cases))),
+        "executed_cases_baseline": live_baseline,
         "tier1_digests": dict(sorted(digests.items())),
     }
     target = Path(out_path) if out_path else (repo / "tests" / "frozen" / "manifest.json")

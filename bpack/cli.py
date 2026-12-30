@@ -26,7 +26,7 @@ from bpack.contracts import (
 from bpack.corpus import load_corpus
 from bpack.discriminating import verify_discriminating
 from bpack.discovery import discover_test_inventory
-from bpack.frozen import audit_suite_change, generate, load_suite, run_suite
+from bpack.frozen import audit_suite_change, generate, load_suite, run_suite, write_frozen_manifest_v2
 from bpack.gate import run_gate
 from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
@@ -344,6 +344,19 @@ def cmd_freeze(args) -> int:
             return 1
 
     generate(boundary, pack, contract.corpus_path, out, root=run_root)
+    if mapped_test_behaviors(pack) and out.resolve().parent == frozen_root:
+        ta_rep = run_test_adapter(contract, root)
+        suite_rep = ta_rep.to_suite_report()
+        if not suite_rep.compile_ok or not suite_rep.report_fresh or not suite_rep.executed_cases:
+            raise ValueError(
+                f"{fdir.name}: cannot freeze `kind: test` manifest without a fresh compiled test run ({ta_rep.detail})"
+            )
+        write_frozen_manifest_v2(
+            root,
+            fdir.name,
+            pack,
+            executed_cases=suite_rep.executed_cases,
+        )
     print(f"froze {contract.suite_name} at {out}")
     return 0
 
