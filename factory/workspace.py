@@ -339,6 +339,72 @@ class WorkspaceManager:
         self._git(wt, "reset", "--hard", ref)
         self._git(wt, "clean", "-fdx")
 
+    def rollback_contract_landing(
+        self,
+        worktree: str | Path,
+        base_ref: str,
+        *,
+        change_rel_path: str | None = None,
+        preserve_dir: str | Path | None = None,
+    ) -> Path | None:
+        """Roll back a failed contract commit to `base_ref` while preserving generated contract artifacts.
+
+        Unlike `reset_worktree_hard`, this uses `git reset --mixed` so generated `specs/`,
+        `corpus/`, `changes/`, and `ledger/` remain intact in the worktree, and optionally
+        snapshots all generated artifacts (including `tests/frozen/`) into `preserve_dir`.
+        """
+        wt = Path(worktree).resolve()
+        preserved: Path | None = None
+        if preserve_dir is not None:
+            dest = Path(preserve_dir).resolve()
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+            for rel_dir in ("specs", "corpus", "changes", "ledger", "tests/frozen"):
+                src_dir = wt / rel_dir
+                if src_dir.is_dir():
+                    dst_dir = dest / rel_dir
+                    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(src_dir, dst_dir, symlinks=False, ignore_dangling_symlinks=True)
+            preserved = dest
+
+        # Undo the failed contract commit without deleting working-tree contract files.
+        self._git(wt, "reset", "--mixed", base_ref)
+
+        # Restore `tests/frozen` in the worktree to match `base_ref` so a subsequent retry
+        # can re-freeze cleanly (the unlanded frozen copy is preserved in `preserve_dir`).
+        frozen_in_base = self._git(wt, "ls-tree", "-r", "--name-only", base_ref, "--", "tests/frozen", check=False)
+        self._git(wt, "clean", "-fdx", "--", "tests/frozen", check=False)
+        if frozen_in_base.returncode == 0 and frozen_in_base.stdout.strip():
+            self._git(wt, "checkout", base_ref, "--", "tests/frozen", check=False)
+        else:
+            frozen_dir = wt / "tests" / "frozen"
+            if frozen_dir.exists():
+                shutil.rmtree(frozen_dir, ignore_errors=True)
+            tests_dir = wt / "tests"
+            if tests_dir.is_dir() and not any(tests_dir.iterdir()):
+                tests_in_base = self._git(wt, "ls-tree", "-r", "--name-only", base_ref, "--", "tests", check=False)
+                if not (tests_in_base.returncode == 0 and tests_in_base.stdout.strip()):
+                    tests_dir.rmdir()
+
+        # Revert CHG status back to `proposed` if commit_contract_single_stage flipped it to `accepted`.
+        if change_rel_path:
+            chg_file = wt / change_rel_path
+            if chg_file.is_file():
+                try:
+                    data = yaml.safe_load(chg_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("status") == "accepted":
+                        data["status"] = "proposed"
+                        chg_file.write_text(
+                            yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                            encoding="utf-8",
+                            newline="\n",
+                        )
+                except Exception:  # noqa: BLE001 - preserve malformed CHG verbatim for inspection
+                    pass
+
+        return preserved
+
     def checkpoint_attempt(self, worktree: str | Path) -> str:
         return self.current_head(Path(worktree).resolve())
 

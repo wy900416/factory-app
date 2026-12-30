@@ -121,6 +121,8 @@ def contract_check_issues(report: ContractCheckReport, *, max_items: int = 20) -
         fid = feat.get("feature", "?")
         for issue in feat.get("issues") or []:
             items.append(f"[{fid}:{issue.get('level', 'error')}] {issue.get('message', '')}")
+    for issue in report.raw.get("changes") or []:
+        items.append(f"[changes:{issue.get('level', 'error')}] {issue.get('message', '')}")
     return items[:max_items]
 
 
@@ -132,6 +134,9 @@ def contract_check_signature(report: ContractCheckReport) -> str:
         for issue in feat.get("issues") or []:
             if issue.get("level", "error") == "error":
                 parts.append(f"{fid}:{issue.get('code', '')}:{issue.get('message', '')}")
+    for issue in report.raw.get("changes") or []:
+        if issue.get("level", "error") == "error":
+            parts.append(f"changes:{issue.get('code', '')}:{issue.get('message', '')}")
     if not parts:
         return ""
     return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
@@ -152,6 +157,8 @@ def summarize_contract_check(report: ContractCheckReport, *, max_bytes: int = 61
         fid = feat.get("feature", "?")
         for issue in feat.get("issues") or []:
             lines.append(f"- [{fid}:{issue.get('level', 'error')}] {issue.get('message', '')}")
+    for issue in report.raw.get("changes") or []:
+        lines.append(f"- [changes:{issue.get('level', 'error')}] {issue.get('message', '')}")
     lines += ["", "Fix every reported contract issue without loosening comparators."]
     return _truncate_utf8("\n".join(lines).rstrip() + "\n", max_bytes=max_bytes)
 

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from bpack.classify import ChangeError, change_from_dict
 from bpack.corpus import CorpusError, load_corpus
 from bpack.frozen import slug
 from bpack.validate import ValidationError, boundary_id, load_yaml, safe_load_yaml, validate
@@ -596,8 +597,123 @@ def trace_matrix(root: Path, feature_dir: Path) -> dict[str, Any]:
     }
 
 
+def _validate_changes(
+    root: Path,
+    loaded_contracts: dict[str, Contract | None],
+) -> list[dict[str, str]]:
+    """Validate all YAML change scopes under `changes/` against schema and workspace contracts."""
+    changes_dir = root / "changes"
+    if not changes_dir.is_dir():
+        return []
+
+    chg_files = sorted(
+        p for p in changes_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".yaml", ".yml")
+    )
+    if not chg_files:
+        return []
+
+    # Collect pack@version -> Contract across all workspace features so single-feature checks
+    # don't falsely flag valid CHG files belonging to sibling features.
+    contracts_by_pack: dict[str, Contract] = {}
+    all_packs_loaded = True
+    for fdir in discover_features(root):
+        contract = loaded_contracts.get(fdir.name)
+        if contract is None and fdir.name not in loaded_contracts:
+            contract = load_contract(root, fdir)
+        if contract is None or not contract.pack_id or contract.version is None:
+            all_packs_loaded = False
+            continue
+        contracts_by_pack[f"{contract.pack_id}@{contract.version}"] = contract
+
+    issues: list[dict[str, str]] = []
+    seen_change_ids: dict[str, str] = {}
+    for chg_path in chg_files:
+        rel = chg_path.relative_to(root).as_posix()
+        try:
+            raw_text = chg_path.read_text(encoding="utf-8")
+            data = safe_load_yaml(raw_text)
+            change = change_from_dict(data)
+        except (OSError, UnicodeDecodeError, ChangeError) as exc:
+            issues.append({
+                "level": "error",
+                "code": "change.invalid",
+                "path": rel,
+                "message": f"{rel}: {exc}",
+            })
+            continue
+        except Exception as exc:  # noqa: BLE001 - YAML parse errors
+            issues.append({
+                "level": "error",
+                "code": "change.invalid",
+                "path": rel,
+                "message": f"{rel}: invalid YAML ({exc})",
+            })
+            continue
+
+        if change.change in seen_change_ids:
+            issues.append({
+                "level": "error",
+                "code": "change.duplicate_id",
+                "path": rel,
+                "message": (
+                    f"{rel}: duplicate change id {change.change!r} "
+                    f"(already declared in {seen_change_ids[change.change]})"
+                ),
+            })
+        else:
+            seen_change_ids[change.change] = rel
+
+        matched = contracts_by_pack.get(change.pack)
+        if matched is not None:
+            expected_boundary = (
+                boundary_id(matched.boundary)
+                if matched.boundary is not None
+                else str(matched.pack.get("boundary") or "").strip()
+            )
+            if expected_boundary and change.boundary != expected_boundary:
+                issues.append({
+                    "level": "error",
+                    "code": "change.boundary_mismatch",
+                    "path": rel,
+                    "message": (
+                        f"{rel}: boundary {change.boundary!r} does not match "
+                        f"pack {change.pack!r} boundary {expected_boundary!r}"
+                    ),
+                })
+            known_behaviors = {
+                str(b.get("id"))
+                for b in (matched.pack.get("behaviors") or [])
+                if isinstance(b, dict) and b.get("id")
+            }
+            if known_behaviors:
+                unknown_behs = sorted(set(change.behaviors) - known_behaviors)
+                if unknown_behs:
+                    issues.append({
+                        "level": "error",
+                        "code": "change.unknown_behaviors",
+                        "path": rel,
+                        "message": (
+                            f"{rel}: unknown behavior(s) for pack {change.pack!r}: "
+                            f"{', '.join(unknown_behs)}"
+                        ),
+                    })
+        elif change.status == "proposed" and contracts_by_pack and all_packs_loaded:
+            issues.append({
+                "level": "error",
+                "code": "change.unknown_pack",
+                "path": rel,
+                "message": (
+                    f"{rel}: proposed change pack {change.pack!r} does not match "
+                    f"any contract pack ({', '.join(sorted(contracts_by_pack))})"
+                ),
+            })
+
+    return issues
+
+
 def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
-    """Validate executable contracts + open questions without heavy Markdown formatting rules."""
+    """Validate executable contracts, change scopes, and open questions."""
     if feature_ids:
         dirs = [resolve_feature(root, fid) for fid in feature_ids]
     else:
@@ -605,6 +721,7 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
 
     feat_reports: list[dict[str, Any]] = []
     all_oqs: list[dict[str, str]] = []
+    loaded_contracts: dict[str, Contract | None] = {}
     total_errors = 0
     total_warnings = 0
 
@@ -615,6 +732,7 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
             all_oqs.append({"feature": fdir.name, **oq})
 
         contract = load_contract(root, fdir)
+        loaded_contracts[fdir.name] = contract
         if contract is None:
             issues.append({
                 "level": "error",
@@ -692,9 +810,14 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
             "warnings": warns,
         })
 
+    change_issues = _validate_changes(root, loaded_contracts)
+    total_errors += sum(1 for i in change_issues if i["level"] == "error")
+    total_warnings += sum(1 for i in change_issues if i["level"] == "warning")
+
     return {
         "root": str(root),
         "features": feat_reports,
+        "changes": change_issues,
         "open_questions": all_oqs,
         "summary": {
             "features": len(dirs),
@@ -793,7 +916,8 @@ def build_contract_prompt(feature_id: str) -> str:
         f"- `specs/{feature_id}/behaviors.yaml` (stable `BEH-*`, `requirements: [FR-...]`, `examples: [TR-...]`, per-behavior `comparators`, `since`)\n"
         f"- `specs/{feature_id}/corpus.jsonl` (complete input/output traces covering every declared outcome)\n"
         f"- `specs/{feature_id}/runner.yaml` (`source`, `root`, and optional `protocol: cli|http|kafka` / `commands` / `routes` / `topics` / `drain_timeout` / `settle_ms` / `exit_mode` / `interpreter`)\n"
-        f"- `specs/{feature_id}/spec.md` (concise notes + `## Open questions` for any unresolved ambiguity)\n\n"
+        f"- `specs/{feature_id}/spec.md` (concise notes + `## Open questions` for any unresolved ambiguity)\n"
+        f"- `changes/CHG-*.yaml` (mandatory keys: `change`, `pack: <pack>@<version>`, `boundary: <system>@<version>`, `behaviors: [BEH-...]`, `status: proposed`; optional: `reason`, `owner`, `declared_at`)\n\n"
         + _protocol_io_schema_doc()
     )
 
@@ -831,7 +955,8 @@ def build_discover_prompt(
         f"2. `specs/{feature_id}/behaviors.yaml`\n"
         f"3. `specs/{feature_id}/corpus.jsonl`\n"
         f"4. `specs/{feature_id}/runner.yaml`\n"
-        f"5. Record any confirmed legacy bugs in `ledger/known-deviations.yaml` instead of blessing them as desired requirements.\n\n"
+        f"5. `changes/CHG-*.yaml` (proposed change scope referencing the pack, boundary, and behaviors)\n"
+        f"6. Record any confirmed legacy bugs in `ledger/known-deviations.yaml` instead of blessing them as desired requirements.\n\n"
         f"## Schema Rules & Valid Enumerations\n\n"
         f"### 1. `specs/systems/<system>.boundary.yaml`\n"
         f"- **Mandatory top-level keys**: `system`, `owner`, `version`, `declared_at`, `faces`, `outcomes`, `state`, `env`, `comparators`, `unknowns`.\n"
@@ -874,6 +999,9 @@ def build_discover_prompt(
         f"  - Python CLI: `source: src/app.py`, `root: .` (defaults to `python`).\n"
         f"  - Java CLI (JAR): `root: .` (or subproject dir), `build: [\"mvn\", \"-B\", \"-DskipTests\", \"package\"]`, `source: target/app.jar`, `interpreter: [\"java\", \"-jar\"]`, `commands: [...]`.\n"
         f"  - Java / Spring Boot HTTP service (single repo or monorepo subproject): `root: services/order-app`, `build: [\"mvn\", \"-B\", \"-DskipTests\", \"package\"]` (or `build_cwd: .` with `[\"mvn\", \"-B\", \"-pl\", \"services/order-app\", \"-am\", \"-DskipTests\", \"package\"]`), `source: target/order-app.jar`, `interpreter: [\"java\", \"-jar\"]`, `protocol: http`, `port_env: SERVER_PORT`, `health_path: /actuator/health`, `startup_timeout: 60`, `routes: [...]`.\n\n"
+        f"### 5. `changes/CHG-*.yaml`\n"
+        f"- **Mandatory top-level keys**: `change` (e.g. `CHG-1`), `pack` (must equal `<pack>@<version>` from `behaviors.yaml`), `boundary` (must equal `<system>@<version>` from `behaviors.yaml`), `behaviors` (non-empty list of unique `BEH-*` IDs from `behaviors.yaml`), `status` (`proposed` before human approval).\n"
+        f"- Recommended keys: `reason`, `owner`, `declared_at` (`YYYY-MM-DD`).\n\n"
         f"## Valid Worked Example\n\n"
         f"`specs/systems/app.boundary.yaml`:\n"
         f"```yaml\n"
@@ -939,5 +1067,16 @@ def build_discover_prompt(
         f"source: {source_example}\n"
         f"root: .\n"
         f"commands: [run]\n"
+        f"```\n\n"
+        f"`changes/CHG-1.yaml`:\n"
+        f"```yaml\n"
+        f"change: CHG-1\n"
+        f"pack: app/cli@1\n"
+        f"boundary: app@1\n"
+        f"behaviors: [BEH-1]\n"
+        f"reason: adopt baseline for {feature_id}\n"
+        f"owner: team\n"
+        f"status: proposed\n"
+        f"declared_at: '2026-01-01'\n"
         f"```\n"
     )

@@ -111,6 +111,42 @@ class WorkspaceTests(unittest.TestCase):
         finally:
             self.ws.remove_worktree(wt)
 
+    def test_rollback_contract_landing_preserves_artifacts_and_resets_head(self) -> None:
+        base_sha = self.ws.current_head()
+        wt = self.ws.create_worktree(self.tw.tmp / "contract-git", base_sha)
+        try:
+            write_sample_contract(wt, "001-demo", change_status="proposed")
+            frozen_file = wt / "tests" / "frozen" / "demo-cli@1" / "manifest.json"
+            frozen_file.parent.mkdir(parents=True, exist_ok=True)
+            frozen_file.write_text('{"suite": "demo-cli@1"}\n', encoding="utf-8")
+
+            c1 = self.ws.commit_contract_single_stage(
+                wt, "001-demo", change_rel_path="changes/CHG-1.yaml", owner="tony"
+            )
+            self.assertNotEqual(c1, base_sha)
+
+            preserve_dir = self.tw.tmp / "preserved-contract"
+            returned = self.ws.rollback_contract_landing(
+                wt, base_sha, change_rel_path="changes/CHG-1.yaml", preserve_dir=preserve_dir
+            )
+            self.assertEqual(returned, preserve_dir.resolve())
+            self.assertEqual(self.ws.current_head(wt), base_sha)
+
+            # Generated contract files remain intact in the worktree.
+            self.assertTrue((wt / "specs" / "001-demo" / "behaviors.yaml").is_file())
+            self.assertTrue((wt / "specs" / "001-demo" / "corpus.jsonl").is_file())
+            self.assertTrue((wt / "changes" / "CHG-1.yaml").is_file())
+            chg_doc = yaml.safe_load((wt / "changes" / "CHG-1.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(chg_doc["status"], "proposed")
+
+            # Unlanded frozen suite is cleared from worktree (so re-freeze succeeds) but preserved in snapshot.
+            self.assertFalse((wt / "tests" / "frozen").exists())
+            self.assertTrue((preserve_dir / "specs" / "001-demo" / "behaviors.yaml").is_file())
+            self.assertTrue((preserve_dir / "changes" / "CHG-1.yaml").is_file())
+            self.assertTrue((preserve_dir / "tests" / "frozen" / "demo-cli@1" / "manifest.json").is_file())
+        finally:
+            self.ws.remove_worktree(wt)
+
     def test_empty_protected_paths_rejected(self) -> None:
         with self.assertRaises(WorkspaceError):
             WorkspaceManager(self.repo, ())

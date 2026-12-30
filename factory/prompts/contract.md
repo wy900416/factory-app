@@ -25,6 +25,8 @@ Proposed change file: `changes/{{CHANGE_ID}}.yaml`
    **discriminating public trace** that kills trivial stubs.
 5. For genuine ambiguity not answered by the request, add an unchecked item
    `- [ ] ...` under `## Open questions` in `specs/{{FEATURE_ID}}/spec.md`.
-6. Write `changes/{{CHANGE_ID}}.yaml` with **`status: proposed`** listing every
-   new or modified `BEH-*` id.
+6. Write `changes/{{CHANGE_ID}}.yaml` with mandatory keys
+   `change: {{CHANGE_ID}}`, `pack: <pack>@<version>`,
+   `boundary: <system>@<version>`, `behaviors: [BEH-...]`, and
+   **`status: proposed`** (plus `reason`, `owner`, `declared_at`).
 {{ANSWERS}}{{FEEDBACK}}

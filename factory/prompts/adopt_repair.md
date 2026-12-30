@@ -20,5 +20,5 @@ Proposed change scope: `changes/{{CHANGE_ID}}.yaml`
   - Trace-verified behaviors reference trace IDs in `corpus.jsonl` via `examples: [TR-...]`.
   - Integration-test-adapter behaviors declare `verifier: test-adapter`, `tests: ["ClassName#methodName"]` (or `"path/test_file.py::test_name"`), and `operation` / `operations` anchored in genuine assertions.
 - For `runner.yaml`: keep deterministic `root`, `build`, `build_cwd`, `source`, `interpreter`, `test_cwd`, `test_command`, and optional `gradle_max_workers` / `gradle_no_daemon` / `max_workers` consistent with the inventory above.
-- Keep `changes/{{CHANGE_ID}}.yaml` with **`status: proposed`**, and record confirmed legacy bugs in `ledger/known-deviations.yaml` instead of blessing defects as desired behavior.
+- Keep `changes/{{CHANGE_ID}}.yaml` valid with mandatory keys `change: {{CHANGE_ID}}`, `pack: <pack>@<version>`, `boundary: <system>@<version>`, `behaviors: [BEH-...]`, and **`status: proposed`**, and record confirmed legacy bugs in `ledger/known-deviations.yaml` instead of blessing defects as desired behavior.
 {{FEEDBACK}}

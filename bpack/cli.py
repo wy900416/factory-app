@@ -104,6 +104,8 @@ def cmd_check_contract(args) -> int:
         for feat in rep["features"]:
             for issue in feat["issues"]:
                 print(f"{issue['level']}: {feat['feature']}: {issue['message']}", file=sys.stderr)
+        for issue in rep.get("changes") or []:
+            print(f"{issue['level']}: changes: {issue['message']}", file=sys.stderr)
     return 1 if rep["summary"]["errors"] else 0
 
 

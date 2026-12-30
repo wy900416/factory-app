@@ -213,6 +213,9 @@ def _run_gate_on_root(
         for issue in feat["issues"]:
             if issue["level"] == "error":
                 c_errors.append(f"{feat['feature']}: {issue['message']}")
+    for issue in contract_rep.get("changes") or []:
+        if issue["level"] == "error":
+            c_errors.append(f"changes: {issue['message']}")
     c_summary = contract_rep["summary"]
     checks.append(GateCheck(
         name="contract-check",

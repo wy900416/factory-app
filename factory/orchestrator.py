@@ -92,10 +92,12 @@ def _ensure_chg_file_exists(
     owner: str,
     reason: str,
 ) -> str | None:
+    for ext in (".yaml", ".yml"):
+        existing_rel = f"changes/{change_id}{ext}"
+        if (root / existing_rel).is_file():
+            return existing_rel
     rel = f"changes/{change_id}.yaml"
     target = root / rel
-    if target.is_file():
-        return rel
     behaviors_path = root / "specs" / feature_id / "behaviors.yaml"
     if not behaviors_path.is_file():
         return None
@@ -355,7 +357,7 @@ def _read_draft_inventory(wt: Path, feature_id: str) -> dict[str, Any]:
 
     changes_dir = wt / "changes"
     if changes_dir.is_dir():
-        for cf in sorted(changes_dir.glob("*.yaml")):
+        for cf in sorted(p for p in changes_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml")):
             existing_files.append(f"changes/{cf.name}")
 
     return {
@@ -795,6 +797,12 @@ class Orchestrator:
                     wt = self._contract_worktree_path(state.run_id)
                     if wt.is_dir() and (wt / "specs" / state.feature_id).is_dir():
                         check = self.gate.check_contract(wt, [state.feature_id])
+                        if not check.ok:
+                            issues = contract_check_issues(check, max_items=5)
+                            raise ValueError(
+                                f"cannot --accept-chg while contract validation fails ({check.errors} error(s)): "
+                                + "; ".join(issues)
+                            )
                         if check.open_questions:
                             oq_ids = ", ".join(str(q.get("id") or "?") for q in check.open_questions)
                             raise ValueError(
@@ -1574,6 +1582,13 @@ class Orchestrator:
     def _advance_from_approval(self, state: RunState, wt: Path, *, keep_workspaces: bool = False) -> RunState:
         assert state.feature_id is not None
         check = self.gate.check_contract(wt, [state.feature_id])
+        if not check.ok:
+            issues = contract_check_issues(check, max_items=5)
+            return self._escalate(
+                state, "contract_invalid",
+                f"contract validation failed before approval ({check.errors} error(s)): {'; '.join(issues)}",
+                worktree_for_summary=wt,
+            )
         if check.open_questions:
             decisions = open_questions_to_decisions(check.open_questions)
             return self._escalate(
@@ -1615,6 +1630,29 @@ class Orchestrator:
         state.approved = True
         self.store.save_state(state)
         return self._land_and_continue(state, wt, keep_workspaces=keep_workspaces)
+
+    def _rollback_failed_contract_landing(
+        self,
+        state: RunState,
+        wt: Path,
+        base_ref: str,
+    ) -> dict[str, Any]:
+        preserve_target = self.store.run_dir(state.run_id) / "preserved-contract"
+        preserved = self.ws.rollback_contract_landing(
+            wt,
+            base_ref,
+            change_rel_path=state.change_path,
+            preserve_dir=preserve_target,
+        )
+        state.contract_commit = None
+        state.approved = False
+        state.approved_contract_digest = None
+        details: dict[str, Any] = {"contract_worktree": str(wt)}
+        if preserved is not None:
+            state.metadata["preserved_artifacts_dir"] = str(preserved)
+            details["preserved_artifacts_dir"] = str(preserved)
+        state.metadata["contract_worktree"] = str(wt)
+        return details
 
     def _land_and_continue(self, state: RunState, wt: Path, *, keep_workspaces: bool = False) -> RunState:
         """Single-stage contract commit (accept CHG + freeze + commit + protect)."""
@@ -1663,12 +1701,13 @@ class Orchestrator:
             )
             self.store.write_gate_report(state.run_id, "protect-contract.json", protect.to_dict())
             if not protect.ok:
-                self.ws.reset_worktree_hard(wt, base_ref)
-                state.contract_commit = None
+                preserved_details = self._rollback_failed_contract_landing(state, wt, base_ref)
                 return self._escalate(
                     state, "protect_failed",
-                    f"bp protect blocked contract landing: {'; '.join(protect.errors)}",
+                    f"bp protect blocked contract landing: {'; '.join(protect.errors)} "
+                    f"(generated artifacts preserved in {preserved_details.get('preserved_artifacts_dir', wt)})",
                     worktree_for_summary=wt,
+                    details=preserved_details,
                 )
 
             if state.mode == "ADOPT":
@@ -1684,23 +1723,30 @@ class Orchestrator:
                 self.store.write_gate_report(state.run_id, "gate-adopt.json", gate_rep.to_dict())
                 state.last_gate_summary = gate_rep.to_dict().get("summary")
                 if not gate_rep.ok or not gate_rep.checks:
-                    self.ws.reset_worktree_hard(wt, base_ref)
-                    state.contract_commit = None
+                    preserved_details = self._rollback_failed_contract_landing(state, wt, base_ref)
                     bundle = summarize_gate_report(gate_rep, max_bytes=self.config.budgets.feedback_max_bytes)
                     return self._escalate(
                         state, "adopt_gate_failed",
-                        f"ADOPT baseline failed gate: {', '.join(bundle.failed_checks) or 'empty gate'}",
+                        f"ADOPT baseline failed gate: {', '.join(bundle.failed_checks) or 'empty gate'} "
+                        f"(generated artifacts preserved in {preserved_details.get('preserved_artifacts_dir', wt)})",
                         worktree_for_summary=wt,
+                        details=preserved_details,
                     )
                 state.candidate_commit = state.contract_commit
                 return self._deliver(state, wt, keep_workspaces=keep_workspaces)
         except Exception as exc:  # noqa: BLE001
+            preserved_details: dict[str, Any] = {}
             try:
-                self.ws.reset_worktree_hard(wt, base_ref)
+                preserved_details = self._rollback_failed_contract_landing(state, wt, base_ref)
             except Exception:  # noqa: BLE001
-                pass
-            state.contract_commit = None
-            return self._escalate(state, "land_contract_failed", str(exc), worktree_for_summary=wt)
+                state.contract_commit = None
+            return self._escalate(
+                state,
+                "land_contract_failed",
+                str(exc),
+                worktree_for_summary=wt,
+                details=preserved_details,
+            )
 
         state.stage = "IMPLEMENT"
         self.store.save_state(state)

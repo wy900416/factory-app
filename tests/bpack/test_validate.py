@@ -228,6 +228,92 @@ class CheckContractCliValidationTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("unknowns", err.getvalue())
 
+    def test_bp_check_contract_rejects_invalid_chg_missing_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_workspace(root, sample_boundary(), sample_pack())
+            (root / "changes").mkdir()
+            (root / "changes" / "CHG-1.yml").write_text(
+                yaml.safe_dump({"behaviors": ["BEH-SPECD-001"], "status": "proposed"}),
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                code = bp_main(["check-contract", "--root", str(root)])
+            self.assertEqual(code, 1)
+            stderr = err.getvalue()
+            self.assertIn("changes/CHG-1.yml", stderr)
+            self.assertIn("missing `change`", stderr)
+            self.assertIn("missing `pack`", stderr)
+            self.assertIn("missing `boundary`", stderr)
+
+    def test_bp_check_contract_validates_chg_cross_references(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_workspace(root, sample_boundary(), sample_pack())
+            (root / "changes").mkdir()
+            (root / "changes" / "CHG-1.yaml").write_text(
+                yaml.safe_dump({
+                    "change": "CHG-1",
+                    "pack": "specd/cli@1",
+                    "boundary": "wrong@1",
+                    "behaviors": ["BEH-SPECD-001", "BEH-UNKNOWN"],
+                    "status": "proposed",
+                }),
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                code = bp_main(["check-contract", "--root", str(root), "--json"])
+            self.assertEqual(code, 1)
+            rep = json.loads(out.getvalue())
+            codes = {i["code"] for i in rep["changes"]}
+            self.assertIn("change.boundary_mismatch", codes)
+            self.assertIn("change.unknown_behaviors", codes)
+
+    def test_bp_check_contract_checks_proposed_pack_but_allows_historical_accepted_chg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_workspace(root, sample_boundary(), sample_pack())
+            (root / "changes").mkdir()
+            # Historical accepted CHG for older pack version is allowed.
+            (root / "changes" / "CHG-1.yaml").write_text(
+                yaml.safe_dump({
+                    "change": "CHG-1",
+                    "pack": "specd/cli@0",
+                    "boundary": "specd@1",
+                    "behaviors": ["BEH-OLD"],
+                    "status": "accepted",
+                }),
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code_ok = bp_main(["check-contract", "--root", str(root)])
+            self.assertEqual(code_ok, 0)
+
+            # Proposed CHG referencing a non-existent pack must fail before approval.
+            (root / "changes" / "CHG-2.yaml").write_text(
+                yaml.safe_dump({
+                    "change": "CHG-2",
+                    "pack": "nonexistent/cli@1",
+                    "boundary": "specd@1",
+                    "behaviors": ["BEH-SPECD-001"],
+                    "status": "proposed",
+                }),
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                code_bad = bp_main(["check-contract", "--root", str(root), "--json"])
+            self.assertEqual(code_bad, 1)
+            rep = json.loads(out.getvalue())
+            self.assertTrue(any(i["code"] == "change.unknown_pack" for i in rep["changes"]))
+
+    def test_discover_prompt_documents_chg_required_fields(self) -> None:
+        from bpack.contracts import build_discover_prompt
+
+        prompt = build_discover_prompt("001-baseline", "src/app.py")
+        self.assertIn("changes/CHG-*.yaml", prompt)
+        for key in ("`change`", "`pack`", "`boundary`", "`behaviors`", "`status`"):
+            self.assertIn(key, prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
