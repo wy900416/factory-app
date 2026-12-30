@@ -19,11 +19,23 @@ from bpack.state import SeedCache, inside_stores, observe_state, prepare_trace_w
 DEFAULT_TIMEOUT_SECONDS = 60.0
 
 ENV_ALLOWLIST = (
-    "PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
+    "PATH", "HOME", "USER", "LOGNAME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
     "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     "PYTHONIOENCODING", "PYTHONHASHSEED", "PYTHONUTF8",
+    "JAVA_HOME", "JDK_HOME", "JRE_HOME",
+    "M2_HOME", "MAVEN_HOME", "MAVEN_OPTS",
+    "GRADLE_HOME", "GRADLE_USER_HOME", "GRADLE_OPTS",
+    "CARGO_HOME", "RUSTUP_HOME", "GOROOT", "GOPATH",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
 )
+
+_BUILD_IGNORE_DIRS = frozenset({
+    ".git", ".factory", "target", "build", "dist", "out",
+    "node_modules", ".gradle", "__pycache__", ".venv", "venv",
+})
 
 
 class RunnerError(ValueError):
@@ -91,6 +103,101 @@ def is_python_runner(
         return False
     name = Path(str(interpreter[0])).name.lower()
     return name == "py" or name.startswith("python")
+
+
+def _source_tree_newer_than(artifact_mtime: float, watch_dirs: Sequence[Path], workspace_root: Path) -> bool:
+    ws = workspace_root.resolve()
+    skip_roots = {
+        (ws / "specs").resolve(),
+        (ws / "tests" / "frozen").resolve(),
+        (ws / "changes").resolve(),
+        (ws / "ledger").resolve(),
+        (ws / "corpus").resolve(),
+    }
+    seen_dirs: set[Path] = set()
+    for base in watch_dirs:
+        resolved_base = base.resolve()
+        if not resolved_base.is_dir() or resolved_base in seen_dirs:
+            continue
+        seen_dirs.add(resolved_base)
+        for dirpath, dirnames, filenames in os.walk(resolved_base, followlinks=False):
+            cur = Path(dirpath).resolve()
+            if cur in skip_roots:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _BUILD_IGNORE_DIRS and (cur / d).resolve() not in skip_roots
+            ]
+            for fname in filenames:
+                fpath = cur / fname
+                try:
+                    if fpath.stat().st_mtime > artifact_mtime:
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def ensure_contract_built(
+    contract,
+    workspace_root: str | Path,
+    *,
+    override_source: str | Path | None = None,
+    force: bool = False,
+) -> Path:
+    """Build `contract.source` via `runner.yaml` `build:` when missing or older than sources."""
+    ws = Path(workspace_root).resolve()
+    if override_source is not None:
+        return contract.resolve_source_path(ws, override_source)
+
+    source_path = contract.resolve_source_path(ws)
+    build_cmd = contract.build_command
+    if not build_cmd:
+        return source_path
+
+    build_cwd = contract.resolve_build_cwd(ws)
+    if not build_cwd.is_dir():
+        raise RunnerError(f"{contract.feature_id}: build directory does not exist: {build_cwd}")
+    run_root = contract.resolve_run_root(ws)
+
+    need_build = force or not source_path.is_file()
+    if not need_build:
+        try:
+            need_build = _source_tree_newer_than(source_path.stat().st_mtime, (run_root, build_cwd), ws)
+        except OSError:
+            need_build = True
+
+    if need_build:
+        try:
+            proc = subprocess.run(
+                build_cmd,
+                cwd=str(build_cwd),
+                env=build_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=contract.build_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RunnerError(
+                f"{contract.feature_id}: runner.yaml build timed out after {contract.build_timeout:g}s: "
+                f"{' '.join(build_cmd)}"
+            ) from exc
+        except OSError as exc:
+            raise RunnerError(
+                f"{contract.feature_id}: could not execute runner.yaml build {build_cmd[0]!r}: {exc}"
+            ) from exc
+        if proc.returncode != 0:
+            raw_detail = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"exit {proc.returncode}"
+            tail = raw_detail[-1200:] if len(raw_detail) > 1200 else raw_detail
+            raise RunnerError(
+                f"{contract.feature_id}: runner.yaml build failed (exit {proc.returncode} in {build_cwd}): {tail}"
+            )
+
+    return contract.resolve_source_path(ws)
 
 
 def _resolve_max_workers(count: int, max_workers: int | None) -> int:

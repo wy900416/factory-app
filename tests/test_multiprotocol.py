@@ -525,5 +525,173 @@ class TestBehaviorComparatorsSchemasAndAdoptReplay(unittest.TestCase):
             tw.cleanup()
 
 
+class TestMonorepoAndJarBuild(unittest.TestCase):
+    def test_adopt_monorepo_subproject_with_gitignored_built_artifact_e2e(self) -> None:
+        import sys
+        import time
+
+        from bpack.contracts import load_contract
+        from bpack.runner import ensure_contract_built
+        from factory.config import BudgetsConfig, FactoryConfig, PolicyConfig
+        from factory.drivers.mock import CallbackDriver
+        from factory.orchestrator import Orchestrator
+        from factory.workspace import WorkspaceError
+        from tests.helpers import TempWorkspace, git
+
+        tw = TempWorkspace()
+        try:
+            mono = tw.tmp / "monorepo"
+            (mono / "services/billing-app").mkdir(parents=True)
+            (mono / "services/billing-app/billing.py").write_text("print('unrelated')\n", encoding="utf-8")
+
+            order_dir = mono / "services/order-app"
+            (order_dir / "src").mkdir(parents=True)
+            (order_dir / "data").mkdir(parents=True)
+            (order_dir / "data/prefix.txt").write_text("ORDER:", encoding="utf-8")
+            (order_dir / "src/Main.txt").write_text("v1", encoding="utf-8")
+            # Build script compiles src/Main.txt into gitignored target/order-app.jar (executable Python zip/script).
+            (order_dir / "build_jar.py").write_text(
+                "from pathlib import Path\n"
+                "ver = Path('src/Main.txt').read_text(encoding='utf-8').strip()\n"
+                "cnt_file = Path('target/build_count.txt')\n"
+                "cnt_file.parent.mkdir(parents=True, exist_ok=True)\n"
+                "n = int(cnt_file.read_text()) + 1 if cnt_file.is_file() else 1\n"
+                "cnt_file.write_text(str(n))\n"
+                "Path('target/order-app.jar').write_text(\n"
+                "    'import sys; from pathlib import Path\\n'\n"
+                "    'p = Path(\"data/prefix.txt\").read_text().strip()\\n'\n"
+                "    f'print(f\"{{p}}{ver}:{{sys.argv[1]}}\")\\n',\n"
+                "    encoding='utf-8',\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            (mono / ".gitignore").write_text("**/target/\n.factory/runs/\n", encoding="utf-8")
+
+            git(mono, "init")
+            git(mono, "config", "user.email", "t@example.com")
+            git(mono, "config", "user.name", "T")
+            git(mono, "add", "-A")
+            git(mono, "commit", "-m", "init monorepo")
+
+            cfg = FactoryConfig(
+                owner="tony",
+                bp_home=None,
+                deliver="local-commit",
+                budgets=BudgetsConfig(contract_attempts=2, coding_attempts=2, stuck_repeat_limit=2),
+                policy=PolicyConfig(verify_discriminating=True),
+            )
+
+            # Guard: running with --repo pointing at a monorepo subdirectory gives a clear error.
+            sub_orch = Orchestrator(order_dir, cfg)
+            with self.assertRaises(WorkspaceError) as sub_err:
+                sub_orch.run_adopt(source="src/Main.txt")
+            self.assertIn("subdirectory of git repository", str(sub_err.exception))
+            self.assertIn("services/order-app", str(sub_err.exception))
+
+            # Run factory adopt from monorepo root targeting only services/order-app.
+            def contract_fn(task):
+                self.assertIn("monorepo", task.prompt)
+                self.assertIn("services/order-app", task.prompt)
+                fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
+                (task.workdir / "specs/systems/order.boundary.yaml").write_text(
+                    yaml.safe_dump({
+                        "system": "order",
+                        "owner": "tony",
+                        "version": 1,
+                        "declared_at": "2026-01-01",
+                        "faces": {
+                            "upstream": [{"protocol": "cli", "operations": ["greet"]}],
+                            "user": [{"surface": "cli", "observables": ["exit_code", "stdout", "stderr"]}],
+                            "downstream": [],
+                        },
+                        "outcomes": {"ok": "printed order greeting"},
+                        "state": {"files": {"mode": "read-only", "paths": "per trace"}},
+                        "env": {"clock": "fixed"},
+                        "comparators": [
+                            {"path": "exit_code", "mode": "exact"},
+                            {"path": "stdout", "mode": "exact"},
+                        ],
+                        "unknowns": [],
+                    }),
+                    encoding="utf-8",
+                )
+                fdir = task.workdir / "specs" / fid
+                (fdir / "behaviors.yaml").write_text(
+                    yaml.safe_dump({
+                        "pack": "order/cli",
+                        "version": 1,
+                        "boundary": "order@1",
+                        "owner": "tony",
+                        "updated_at": "2026-01-01",
+                        "behaviors": [{
+                            "id": "BEH-1", "title": "greet order", "requirements": ["FR-001"],
+                            "given": "prefix file in subproject", "when": "greet item-7",
+                            "then": "prints ORDER:v1:greet",
+                            "examples": ["TR-1"], "comparators": ["exit_code", "stdout"], "since": 1,
+                        }],
+                    }),
+                    encoding="utf-8",
+                )
+                (fdir / "corpus.jsonl").write_text(
+                    json.dumps({
+                        "id": "TR-1", "behavior": "BEH-1", "boundary": "order@1", "outcome": "ok",
+                        "inbound": {"argv": ["greet"]},
+                        "state": {"paths": ["data/prefix.txt"]},
+                        "env": {"clock": "fixed"},
+                        "outbound": {"exit_code": 0, "stdout": "ORDER:v1:greet\n", "stderr": ""},
+                        "source": "hand",
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                # Note: `source: target/order-app.jar` is relative to `root: services/order-app`
+                # and `target/` is gitignored (never committed)!
+                (fdir / "runner.yaml").write_text(
+                    yaml.safe_dump({
+                        "root": "services/order-app",
+                        "build": [sys.executable, "build_jar.py"],
+                        "source": "target/order-app.jar",
+                        "interpreter": [sys.executable],
+                        "commands": ["greet"],
+                    }),
+                    encoding="utf-8",
+                )
+                return 0, "adopted order-app"
+
+            orch = Orchestrator(
+                mono, cfg, contract_driver=CallbackDriver(contract_fn, name="mock-contract"),
+            )
+            state = orch.run_adopt(source="services/order-app")
+            self.assertEqual(state.status, "waiting_human", state.last_error)
+            self.assertEqual(state.escalation_reason, "chg_approval")
+
+            # Approve and resume: `bp freeze` captures subproject fixture and
+            # `bp gate --checkout-head` exports clean git archive (no target/) and auto-runs `build:`.
+            orch.approve(state.run_id, accept_chg=True)
+            done = orch.resume(state.run_id)
+            self.assertEqual(done.status, "delivered", done.last_error)
+
+            # Check incremental build caching & stale rebuild detection directly on monorepo checkout.
+            git(mono, "checkout", "factory/integration")
+            fdir = mono / "specs" / str(done.feature_id)
+            contract = load_contract(mono, fdir)
+            assert contract is not None
+            jar_path = ensure_contract_built(contract, mono)
+            self.assertTrue(jar_path.is_file())
+            count_file = order_dir / "target/build_count.txt"
+            self.assertEqual(count_file.read_text(), "1")
+
+            # Immediate second call does NOT rebuild when sources are unchanged.
+            ensure_contract_built(contract, mono)
+            self.assertEqual(count_file.read_text(), "1")
+
+            # Touching source triggers automatic rebuild.
+            time.sleep(0.02)
+            (order_dir / "src/Main.txt").write_text("v2", encoding="utf-8")
+            ensure_contract_built(contract, mono)
+            self.assertEqual(count_file.read_text(), "2")
+        finally:
+            tw.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

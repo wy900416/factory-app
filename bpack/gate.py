@@ -25,7 +25,7 @@ from bpack.frozen import SuiteError, load_suite, run_suite
 from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
-from bpack.runner import RunnerError
+from bpack.runner import RunnerError, ensure_contract_built
 from bpack.validate import ValidationError, load_yaml, validate
 
 
@@ -239,8 +239,17 @@ def _run_gate_on_root(
             ))
             continue
 
-        source_path = _resolve_path(contract.source, exec_root)
-        run_root = _resolve_path(contract.run_root, exec_root)
+        run_root = contract.resolve_run_root(exec_root)
+        try:
+            source_path = ensure_contract_built(contract, exec_root)
+        except (RunnerError, ContractError, OSError, ValueError) as exc:
+            checks.append(GateCheck(
+                name=f"build:{feature_id}",
+                ok=False,
+                detail=str(exc),
+                errors=(str(exc),),
+            ))
+            continue
         if not source_path.is_file():
             checks.append(GateCheck(
                 name=f"contract:{feature_id}",

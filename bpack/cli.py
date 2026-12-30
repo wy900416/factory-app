@@ -31,6 +31,7 @@ from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
 from bpack.reconcile import reconcile as run_reconcile
 from bpack.regen import build_regen_prompt, compare_implementations
+from bpack.runner import ensure_contract_built
 from bpack.validate import load_yaml, validate
 
 
@@ -148,7 +149,7 @@ def cmd_check(args) -> int:
     pack_path = _resolve(args.pack, root) if args.pack else contract.path / "behaviors.yaml"
     corpus_path = _resolve(args.corpus, root) if args.corpus else contract.corpus_path
     source = args.source or (contract.source if contract else "")
-    run_root = _resolve(contract.run_root, root) if contract else root
+    run_root = contract.resolve_run_root(root) if contract else root
 
     boundary = load_yaml(boundary_path)
     pack = load_yaml(pack_path)
@@ -167,11 +168,18 @@ def cmd_check(args) -> int:
     if known is None and (root / "ledger/known-deviations.yaml").is_file():
         known = str(root / "ledger/known-deviations.yaml")
 
+    resolved_source: Path | None = None
+    if actuals is None and source:
+        if contract is not None:
+            resolved_source = ensure_contract_built(contract, root, override_source=args.source)
+        else:
+            resolved_source = _resolve(source, root)
+
     outcome = evaluate_check(
         boundary,
         pack,
         corpus_path,
-        source=None if (actuals is not None or not source) else _resolve(source, root),
+        source=resolved_source,
         interpreter=interpreter,
         runner_config=runner_cfg or None,
         actuals=actuals,
@@ -199,8 +207,8 @@ def cmd_reconcile(args) -> int:
     source = args.source or contract.source
     if not source:
         raise ValueError("pass --source or declare `source:` in runner.yaml")
-    source_path = _resolve(source, root)
-    run_root = _resolve(contract.run_root, root)
+    source_path = ensure_contract_built(contract, root, override_source=args.source)
+    run_root = contract.resolve_run_root(root)
     boundary = contract.boundary
     pack = contract.pack
     traces = load_corpus(
@@ -294,16 +302,17 @@ def cmd_freeze(args) -> int:
 
     boundary = load_yaml(contract.boundary_path)
     pack = load_yaml(contract.path / "behaviors.yaml")
+    run_root = contract.resolve_run_root(root)
     if args.verify_discriminating:
         disc_errors = verify_discriminating(
-            boundary, pack, contract.corpus_path, root=root, runner_config=contract.runner_config() or None,
+            boundary, pack, contract.corpus_path, root=run_root, runner_config=contract.runner_config() or None,
         )
         if disc_errors:
             for err in disc_errors:
                 print(f"error: {err}", file=sys.stderr)
             return 1
 
-    generate(boundary, pack, contract.corpus_path, out, root=root)
+    generate(boundary, pack, contract.corpus_path, out, root=run_root)
     print(f"froze {contract.suite_name} at {out}")
     return 0
 
@@ -404,10 +413,11 @@ def cmd_diff(args) -> int:
         if not sep or not name or not path:
             raise ValueError(f"--impl expects NAME=PATH, got {pair!r}")
         impls[name] = _resolve(path, root)
+    exec_root = contract.resolve_run_root(root) if contract else root
     rep = compare_implementations(
         suite,
         impls,
-        root=None if suite.requires else root,
+        root=None if suite.requires else exec_root,
         interpreter=contract.interpreter if contract else None,
         runner_config=contract.runner_config() if contract else None,
     )

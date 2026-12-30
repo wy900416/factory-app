@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,72 @@ class Contract:
     def implementation_topics(self) -> list[str] | None:
         val = self.runner.get("topics")
         return [str(x) for x in val] if isinstance(val, list) else None
+
+    @property
+    def build_command(self) -> list[str] | None:
+        val = self.runner.get("build")
+        if val is None:
+            return None
+        if isinstance(val, str):
+            tokens = shlex.split(val)
+            return tokens or None
+        if isinstance(val, list):
+            tokens = [str(x) for x in val if str(x) != ""]
+            return tokens or None
+        return None
+
+    @property
+    def build_cwd(self) -> str:
+        raw = self.runner.get("build_cwd")
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+        return self.run_root
+
+    @property
+    def build_timeout(self) -> float:
+        raw = self.runner.get("build_timeout")
+        return float(raw) if raw is not None else 600.0
+
+    def resolve_run_root(self, workspace_root: Path) -> Path:
+        p = Path(self.run_root).expanduser()
+        return p.resolve() if p.is_absolute() else (workspace_root.resolve() / p).resolve()
+
+    def resolve_build_cwd(self, workspace_root: Path) -> Path:
+        ws = workspace_root.resolve()
+        p = Path(self.build_cwd).expanduser()
+        resolved = p.resolve() if p.is_absolute() else (ws / p).resolve()
+        try:
+            resolved.relative_to(ws)
+        except ValueError as exc:
+            raise ContractError(
+                f"{self.feature_id}: build_cwd {self.build_cwd!r} escapes workspace {ws}"
+            ) from exc
+        return resolved
+
+    def resolve_source_path(self, workspace_root: Path, override_source: str | Path | None = None) -> Path:
+        raw = str(override_source if override_source is not None else self.source)
+        p = Path(raw).expanduser()
+        if p.is_absolute():
+            return p
+        ws = workspace_root.resolve()
+        repo_candidate = (ws / p).resolve()
+        if override_source is not None:
+            return repo_candidate
+        run_root = self.resolve_run_root(ws)
+        sub_candidate = (run_root / p).resolve()
+        if repo_candidate.is_file():
+            return repo_candidate
+        if sub_candidate.is_file():
+            return sub_candidate
+        if run_root != ws:
+            try:
+                rel_run = run_root.relative_to(ws).as_posix().rstrip("/")
+                raw_posix = p.as_posix().lstrip("./")
+                if not (raw_posix == rel_run or raw_posix.startswith(rel_run + "/")):
+                    return sub_candidate
+            except ValueError:
+                pass
+        return repo_candidate
 
     def runner_config(self) -> dict[str, Any]:
         cfg: dict[str, Any] = {}
@@ -190,6 +257,32 @@ def load_contract(root: Path, feature_dir: Path) -> Contract | None:
                 contract.errors.append(f"{runner_path}: must be a YAML mapping")
             else:
                 contract.runner = raw_runner
+                if "build" in raw_runner and raw_runner["build"] is not None:
+                    bval = raw_runner["build"]
+                    if isinstance(bval, str):
+                        if not bval.strip() or not shlex.split(bval):
+                            contract.errors.append(f"{runner_path}: `build` must not be empty")
+                    elif isinstance(bval, list):
+                        if not bval or not all(isinstance(x, str) and x.strip() for x in bval):
+                            contract.errors.append(
+                                f"{runner_path}: `build` list must contain non-empty strings"
+                            )
+                    else:
+                        contract.errors.append(
+                            f"{runner_path}: `build` must be a command list or string"
+                        )
+                if "build_cwd" in raw_runner and raw_runner["build_cwd"] is not None:
+                    bcwd = raw_runner["build_cwd"]
+                    if not isinstance(bcwd, str) or not bcwd.strip():
+                        contract.errors.append(f"{runner_path}: `build_cwd` must be a non-empty relative path")
+                    elif Path(bcwd).is_absolute() or ".." in Path(bcwd).parts:
+                        contract.errors.append(
+                            f"{runner_path}: `build_cwd` must stay inside the repository root: {bcwd!r}"
+                        )
+                if "build_timeout" in raw_runner and raw_runner["build_timeout"] is not None:
+                    bt = raw_runner["build_timeout"]
+                    if isinstance(bt, bool) or not isinstance(bt, (int, float)) or bt <= 0:
+                        contract.errors.append(f"{runner_path}: `build_timeout` must be a positive number")
         except Exception as exc:  # noqa: BLE001
             contract.errors.append(f"{runner_path}: invalid YAML ({exc})")
     return contract
@@ -325,7 +418,7 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
                 issues.append({"level": "warning", "code": "contract.warning", "message": warn})
             if contract.boundary and contract.corpus_path and contract.corpus_path.is_file():
                 try:
-                    run_root = (root / contract.run_root).resolve() if not Path(contract.run_root).is_absolute() else Path(contract.run_root)
+                    run_root = contract.resolve_run_root(root)
                     load_corpus(
                         contract.corpus_path,
                         boundary=contract.boundary,
@@ -446,7 +539,13 @@ def build_contract_prompt(feature_id: str) -> str:
 
 
 def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
-    src_note = f"Target implementation: `{source}`\n\n" if source else ""
+    src_note = (
+        f"Target implementation / subproject: `{source}`\n"
+        f"(If this repository is a **monorepo**, scope discovery **strictly** to `{source}` — "
+        f"do NOT include routes, topics, CLI commands, or behaviors from unrelated projects in the repo.)\n\n"
+        if source
+        else ""
+    )
     source_example = source or "src/app.py"
     return (
         f"# Brownfield Behavior Discovery (`{feature_id}`)\n\n"
@@ -484,7 +583,10 @@ def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
         f"- **Mandatory fields**: `id`, `behavior` (matches a `BEH-*` id), `boundary` (matches `<system>@<version>`), `outcome` (key in `boundary.outcomes`), `inbound` (object), `state` (non-empty object; if `paths` is used, boundary must declare a `read-only` store), `env` (non-empty object with `clock`), `outbound` (object matching every comparator path in its behavior), `source` (`prod` | `test` | `hand`).\n\n"
         + _protocol_io_schema_doc()
         + f"### 4. `specs/{feature_id}/runner.yaml`\n"
-        f"- Keys: `source` (entry file/jar), `root` (usually `.`), optional `interpreter` (command prefix list), `protocol` (`cli` | `http` | `kafka`), `commands` / `routes` / `topics`, `serve_args`, `port_env`, `health_path`, `startup_timeout`, `bootstrap_env`, `drain_timeout`, `settle_ms`, `exit_mode`.\n"
+        f"- Keys: `source` (entry file/jar, resolved relative to repo root or `runner.yaml` `root`), `root` (working directory for execution, e.g. `.` or monorepo subproject `services/order-app`), optional `build` (command list or string run automatically when `source` is missing or stale, e.g. `[\"mvn\", \"-B\", \"-DskipTests\", \"package\"]`), optional `build_cwd` (defaults to `root`; set to `.` for root multi-module builds like `mvn -B -pl services/order-app -am -DskipTests package`), optional `build_timeout` (seconds, default `600`), optional `interpreter` (command prefix list), `protocol` (`cli` | `http` | `kafka`), `commands` / `routes` / `topics`, `serve_args`, `port_env`, `health_path`, `startup_timeout`, `bootstrap_env`, `drain_timeout`, `settle_ms`, `exit_mode`.\n"
+        f"- **Monorepo & compiled artifacts (Java JAR / Go / Rust)**:\n"
+        f"  - For a monorepo subproject (e.g. `services/order-app`), set `root: services/order-app` so traces and relative fixtures execute inside that subproject directory, and scope `boundary.yaml` / `behaviors.yaml` strictly to that subproject.\n"
+        f"  - Whenever `source` is a gitignored build artifact (like `target/app.jar` or `build/libs/app.jar`), you **MUST** declare `build:` in `runner.yaml`! Clean-tree verification (`bp gate --checkout-head`) exports a fresh `git archive` without untracked files and relies on `runner.yaml`'s `build:` command to produce the artifact.\n"
         f"- **Multi-protocol applications**:\n"
         f"  - Declare **every** upstream protocol (`cli`, `http`, `kafka`) exposed by the application under `boundary.faces.upstream`, and every external dependency under `boundary.faces.downstream` (`http`, `kafka`).\n"
         f"  - To verify multiple protocols in one feature slice, **omit** `protocol:` in `runner.yaml` so `bpack` routes each trace by its `inbound` shape (`argv` -> `cli`, `method`/`path` or `requests` -> `http`, `topic` or `messages` -> `kafka`), and include all matching surface lists (`commands`, `routes`, `topics`) in `runner.yaml` (required for non-Python runners; Python runners auto-scan each active protocol when omitted).\n"
@@ -492,8 +594,8 @@ def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
         f"  - Every declared HTTP operation and Kafka topic must have at least one corpus trace, and every declared outcome must have at least one corpus trace.\n"
         f"- **Language-specific guidance**:\n"
         f"  - Python CLI: `source: src/app.py`, `root: .` (defaults to `python`).\n"
-        f"  - Java CLI (JAR): `source: target/app.jar`, `interpreter: [\"java\", \"-jar\"]`, `root: .`.\n"
-        f"  - Java / Spring Boot HTTP service: `source: target/app.jar`, `interpreter: [\"java\", \"-jar\"]`, `protocol: http`, `port_env: SERVER_PORT`, `health_path: /actuator/health`, `startup_timeout: 60`, `root: .` (or wrap `mvn`/`java` in a small script so `SERVER_PORT` binds the server port).\n\n"
+        f"  - Java CLI (JAR): `root: .` (or subproject dir), `build: [\"mvn\", \"-B\", \"-DskipTests\", \"package\"]`, `source: target/app.jar`, `interpreter: [\"java\", \"-jar\"]`, `commands: [...]`.\n"
+        f"  - Java / Spring Boot HTTP service (single repo or monorepo subproject): `root: services/order-app`, `build: [\"mvn\", \"-B\", \"-DskipTests\", \"package\"]` (or `build_cwd: .` with `[\"mvn\", \"-B\", \"-pl\", \"services/order-app\", \"-am\", \"-DskipTests\", \"package\"]`), `source: target/order-app.jar`, `interpreter: [\"java\", \"-jar\"]`, `protocol: http`, `port_env: SERVER_PORT`, `health_path: /actuator/health`, `startup_timeout: 60`, `routes: [...]`.\n\n"
         f"## Valid Worked Example\n\n"
         f"`specs/systems/app.boundary.yaml`:\n"
         f"```yaml\n"

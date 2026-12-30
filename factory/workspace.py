@@ -149,6 +149,17 @@ class WorkspaceManager:
         return self._git(cwd or self.repo_root, "rev-parse", "--verify", ref, check=False).returncode == 0
 
     def ensure_integration_branch(self) -> str:
+        top_proc = self._git(self.repo_root, "rev-parse", "--show-toplevel")
+        toplevel = Path(top_proc.stdout.strip()).resolve()
+        if toplevel != self.repo_root:
+            try:
+                rel_sub = self.repo_root.relative_to(toplevel).as_posix()
+            except ValueError:
+                rel_sub = self.repo_root.name
+            raise WorkspaceError(
+                f"{self.repo_root} is a subdirectory of git repository {toplevel}; "
+                f"pass --repo {toplevel} and target the subproject via --source {rel_sub}/..."
+            )
         if self.rev_exists(f"refs/heads/{self.integration_branch}"):
             return self._git(self.repo_root, "rev-parse", f"refs/heads/{self.integration_branch}").stdout.strip()
         head = self.current_head()

@@ -205,6 +205,13 @@ class GateRunner:
         for key in (
             "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TMP", "TEMP", "SystemRoot",
+            "JAVA_HOME", "JDK_HOME", "JRE_HOME",
+            "M2_HOME", "MAVEN_HOME", "MAVEN_OPTS",
+            "GRADLE_HOME", "GRADLE_USER_HOME", "GRADLE_OPTS",
+            "CARGO_HOME", "RUSTUP_HOME", "GOROOT", "GOPATH",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+            "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+            "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
         ):
             if key in os.environ:
                 env[key] = os.environ[key]
