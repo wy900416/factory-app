@@ -152,6 +152,38 @@ def parse_ts_declaration(dts_text: str) -> list[str]:
     return sorted(dict.fromkeys(exports))
 
 
+def extract_ts_signatures_tsc(
+    tsconfig_path: str | Path,
+    out_dir: str | Path,
+    *,
+    tsc_bin: str = "tsc",
+) -> dict[str, list[str]]:
+    """Invoke `tsc --declaration --emitDeclarationOnly` and return exported signatures per `.d.ts`."""
+    dest = Path(out_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            tsc_bin,
+            "-p", str(Path(tsconfig_path).resolve()),
+            "--declaration",
+            "--emitDeclarationOnly",
+            "--outDir", str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"tsc declaration emit failed: {(proc.stderr or proc.stdout).strip()}")
+    result: dict[str, list[str]] = {}
+    for dts in sorted(dest.rglob("*.d.ts")):
+        rel = dts.relative_to(dest).as_posix()
+        result[rel] = parse_ts_declaration(dts.read_text(encoding="utf-8"))
+    return result
+
+
 def filter_skeleton_java_files(changed_files: Iterable[str]) -> list[str]:
     """Return `src/main/**/*.java` files excluding inner (`$`) and generated classes."""
     selected: list[str] = []
