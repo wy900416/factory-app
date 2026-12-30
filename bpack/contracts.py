@@ -25,6 +25,104 @@ UNCHECKED_ITEM_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+\[\s\]\s+(.*\S)\s*$")
 YAML_OQ_MARKER_RE = re.compile(r"#\s*(?:OPEN QUESTION|TBD|TODO)\s*[:：]?\s*(.*\S)?", re.I)
 
 
+def _strip_jar_stem_noise(stem: str) -> str:
+    cleaned = re.sub(r"^original-", "", stem, flags=re.I)
+    cleaned = re.sub(r"-(?:plain|sources|javadoc|tests|test)$", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"-SNAPSHOT$", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"-\d+(?:\.\d+)*[A-Za-z0-9_-]*$", "", cleaned)
+    return cleaned or stem
+
+
+def _resolve_jvm_artifact_candidate(
+    raw_source: str,
+    candidate: Path,
+    run_root: Path,
+    interpreter: list[str] | None,
+) -> Path | None:
+    """Resolve JVM JAR/WAR globs, dirs, non-runnable names, or unambiguous missing names."""
+    from bpack.discovery import (
+        _jar_sort_key,
+        detect_gradle_build_dir_name,
+        discover_runnable_jars,
+        is_runnable_jar_artifact,
+    )
+
+    raw_lower = raw_source.lower()
+    has_glob = any(ch in raw_source for ch in ("*", "?", "["))
+    is_jvm_interp = bool(interpreter and "java" in Path(interpreter[0]).name.lower())
+    is_jar_ext = candidate.suffix.lower() in (".jar", ".war")
+    is_artifact_dir = candidate.is_dir() and (candidate.name in ("libs", "target") or is_jvm_interp)
+
+    if not ((has_glob and (".jar" in raw_lower or ".war" in raw_lower)) or is_jar_ext or is_artifact_dir):
+        return None
+
+    if has_glob:
+        matches: list[Path] = []
+        seen: set[Path] = set()
+        if not Path(raw_source).is_absolute() and run_root.is_dir():
+            for m in sorted(run_root.glob(raw_source)):
+                if m.is_file() and is_runnable_jar_artifact(m):
+                    rm = m.resolve()
+                    if rm not in seen:
+                        seen.add(rm)
+                        matches.append(rm)
+        if candidate.parent.is_dir():
+            for m in sorted(candidate.parent.glob(candidate.name)):
+                if m.is_file() and is_runnable_jar_artifact(m):
+                    rm = m.resolve()
+                    if rm not in seen:
+                        seen.add(rm)
+                        matches.append(rm)
+        matches.sort(key=_jar_sort_key)
+        return matches[0] if matches else None
+
+    if candidate.is_file():
+        if is_runnable_jar_artifact(candidate):
+            return candidate
+        siblings = [
+            f.resolve() for f in sorted(candidate.parent.iterdir())
+            if f.is_file() and is_runnable_jar_artifact(f)
+        ]
+        if not siblings:
+            return None
+        base_stem = _strip_jar_stem_noise(candidate.stem).lower()
+        stem_matches = [s for s in siblings if s.stem.lower().startswith(base_stem)]
+        if stem_matches:
+            stem_matches.sort(key=_jar_sort_key)
+            return stem_matches[0]
+        return siblings[0] if len(siblings) == 1 else None
+
+    if candidate.is_dir():
+        if candidate.name in ("libs", "target"):
+            found = [
+                f.resolve() for f in sorted(candidate.iterdir())
+                if f.is_file() and is_runnable_jar_artifact(f)
+            ]
+            found.sort(key=_jar_sort_key)
+        else:
+            found = discover_runnable_jars(candidate, detect_gradle_build_dir_name(candidate))
+        return found[0] if found else None
+
+    # Non-existent .jar/.war path: auto-resolve unambiguous runnable artifact in parent or run_root.
+    if candidate.parent.is_dir():
+        cands = [
+            f.resolve() for f in sorted(candidate.parent.iterdir())
+            if f.is_file() and is_runnable_jar_artifact(f)
+        ]
+        cands.sort(key=_jar_sort_key)
+    else:
+        cands = discover_runnable_jars(run_root, detect_gradle_build_dir_name(run_root))
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    base_stem = _strip_jar_stem_noise(candidate.stem).lower()
+    stem_matches = [c for c in cands if c.stem.lower().startswith(base_stem)]
+    if len(stem_matches) == 1:
+        return stem_matches[0]
+    return None
+
+
 class ContractError(ValueError):
     """Raised when a workspace or feature contract cannot be resolved."""
 
@@ -131,27 +229,39 @@ class Contract:
     def resolve_source_path(self, workspace_root: Path, override_source: str | Path | None = None) -> Path:
         raw = str(override_source if override_source is not None else self.source)
         p = Path(raw).expanduser()
-        if p.is_absolute():
-            return p
         ws = workspace_root.resolve()
-        repo_candidate = (ws / p).resolve()
-        if override_source is not None:
-            return repo_candidate
-        run_root = self.resolve_run_root(ws)
-        sub_candidate = (run_root / p).resolve()
-        if repo_candidate.is_file():
-            return repo_candidate
-        if sub_candidate.is_file():
-            return sub_candidate
-        if run_root != ws:
-            try:
-                rel_run = run_root.relative_to(ws).as_posix().rstrip("/")
-                raw_posix = p.as_posix().lstrip("./")
-                if not (raw_posix == rel_run or raw_posix.startswith(rel_run + "/")):
-                    return sub_candidate
-            except ValueError:
-                pass
-        return repo_candidate
+        if p.is_absolute():
+            base_candidate = p
+            jvm_root = ws if override_source is not None else self.resolve_run_root(ws)
+        elif override_source is not None:
+            base_candidate = (ws / p).resolve()
+            jvm_root = ws
+        else:
+            repo_candidate = (ws / p).resolve()
+            run_root = self.resolve_run_root(ws)
+            sub_candidate = (run_root / p).resolve()
+            jvm_root = run_root
+            if repo_candidate.is_file():
+                base_candidate = repo_candidate
+            elif sub_candidate.is_file():
+                base_candidate = sub_candidate
+            elif run_root != ws:
+                try:
+                    rel_run = run_root.relative_to(ws).as_posix().rstrip("/")
+                    raw_posix = p.as_posix().lstrip("./")
+                    base_candidate = (
+                        repo_candidate
+                        if (raw_posix == rel_run or raw_posix.startswith(rel_run + "/"))
+                        else sub_candidate
+                    )
+                except ValueError:
+                    base_candidate = repo_candidate
+            else:
+                base_candidate = repo_candidate
+        jvm_resolved = _resolve_jvm_artifact_candidate(raw, base_candidate, jvm_root, self.interpreter)
+        if jvm_resolved is not None and jvm_resolved.is_file():
+            return jvm_resolved
+        return base_candidate
 
     def runner_config(self) -> dict[str, Any]:
         cfg: dict[str, Any] = {}
@@ -174,6 +284,9 @@ class Contract:
             "test_timeout",
             "report_path",
             "test_behaviors",
+            "max_workers",
+            "gradle_max_workers",
+            "gradle_no_daemon",
         ):
             if key in self.runner and self.runner[key] is not None:
                 cfg[key] = self.runner[key]
@@ -340,6 +453,31 @@ def load_contract(root: Path, feature_dir: Path) -> Contract | None:
                     tt = raw_runner["test_timeout"]
                     if isinstance(tt, bool) or not isinstance(tt, (int, float)) or tt <= 0:
                         contract.errors.append(f"{runner_path}: `test_timeout` must be a positive number")
+                if "max_workers" in raw_runner and raw_runner["max_workers"] is not None:
+                    mw = raw_runner["max_workers"]
+                    if isinstance(mw, bool) or not isinstance(mw, int) or mw < 1:
+                        contract.errors.append(f"{runner_path}: `max_workers` must be an integer >= 1")
+                if "gradle_max_workers" in raw_runner and raw_runner["gradle_max_workers"] is not None:
+                    gmw = raw_runner["gradle_max_workers"]
+                    if isinstance(gmw, bool) or not isinstance(gmw, int) or gmw < 1:
+                        contract.errors.append(f"{runner_path}: `gradle_max_workers` must be an integer >= 1")
+                if "gradle_no_daemon" in raw_runner and raw_runner["gradle_no_daemon"] is not None:
+                    if not isinstance(raw_runner["gradle_no_daemon"], bool):
+                        contract.errors.append(f"{runner_path}: `gradle_no_daemon` must be a boolean")
+                if "report_path" in raw_runner and raw_runner["report_path"] is not None:
+                    rp = raw_runner["report_path"]
+                    if isinstance(rp, str):
+                        if not rp.strip():
+                            contract.errors.append(f"{runner_path}: `report_path` must not be empty")
+                    elif isinstance(rp, list):
+                        if not rp or not all(isinstance(x, str) and x.strip() for x in rp):
+                            contract.errors.append(
+                                f"{runner_path}: `report_path` list must contain non-empty strings"
+                            )
+                    else:
+                        contract.errors.append(
+                            f"{runner_path}: `report_path` must be a non-empty string or list of strings"
+                        )
         except Exception as exc:  # noqa: BLE001
             contract.errors.append(f"{runner_path}: invalid YAML ({exc})")
     if has_adapter_beh and not contract.runner.get("test_command"):

@@ -97,6 +97,9 @@ class PolicyConfig:
     holdout: bool = False
     require_holdout: bool = False
     verify_discriminating: bool = True
+    gradle_max_workers: int | None = None
+    gradle_no_daemon: bool = False
+    runner_max_workers: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +110,9 @@ class PolicyConfig:
             "holdout": self.holdout,
             "require_holdout": self.require_holdout,
             "verify_discriminating": self.verify_discriminating,
+            "gradle_max_workers": self.gradle_max_workers,
+            "gradle_no_daemon": self.gradle_no_daemon,
+            "runner_max_workers": self.runner_max_workers,
         }
 
 
@@ -220,6 +226,21 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     verify_disc = raw.get("verify_discriminating", True)
     if not isinstance(verify_disc, bool):
         raise ConfigError("policy.verify_discriminating: must be a boolean")
+    gradle_max_workers = raw.get("gradle_max_workers")
+    if gradle_max_workers is not None:
+        if isinstance(gradle_max_workers, bool) or not isinstance(gradle_max_workers, int) or gradle_max_workers < 1:
+            raise ConfigError(
+                f"policy.gradle_max_workers: expected integer >= 1 or null, got {gradle_max_workers!r}"
+            )
+    gradle_no_daemon = raw.get("gradle_no_daemon", False)
+    if not isinstance(gradle_no_daemon, bool):
+        raise ConfigError("policy.gradle_no_daemon: must be a boolean")
+    runner_max_workers = raw.get("runner_max_workers")
+    if runner_max_workers is not None:
+        if isinstance(runner_max_workers, bool) or not isinstance(runner_max_workers, int) or runner_max_workers < 1:
+            raise ConfigError(
+                f"policy.runner_max_workers: expected integer >= 1 or null, got {runner_max_workers!r}"
+            )
     return PolicyConfig(
         auto_approve_additive=auto_approve,
         sandbox=sandbox,
@@ -228,6 +249,9 @@ def _parse_policy(raw: Any) -> PolicyConfig:
         holdout=holdout,
         require_holdout=require_holdout,
         verify_discriminating=verify_disc,
+        gradle_max_workers=gradle_max_workers,
+        gradle_no_daemon=gradle_no_daemon,
+        runner_max_workers=runner_max_workers,
     )
 
 
@@ -353,6 +377,9 @@ def init_config_file(
             "holdout": False,
             "require_holdout": False,
             "verify_discriminating": True,
+            "gradle_max_workers": None,
+            "gradle_no_daemon": False,
+            "runner_max_workers": None,
         },
     }
     target.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")

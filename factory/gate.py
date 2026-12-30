@@ -218,6 +218,10 @@ class GateRunner:
         bp_commit: str | None = None,
         bp_pin_strict: bool = False,
         python_executable: str | None = None,
+        gradle_max_workers: int | None = None,
+        gradle_no_daemon: bool = False,
+        runner_max_workers: int | None = None,
+        audit_cache_dir: str | Path | None = None,
     ) -> None:
         self.bp_home = (
             Path(bp_home).expanduser().resolve()
@@ -227,6 +231,10 @@ class GateRunner:
         self.bp_commit = bp_commit
         self.bp_pin_strict = bp_pin_strict
         self.python_executable = python_executable or sys.executable
+        self.gradle_max_workers = gradle_max_workers
+        self.gradle_no_daemon = gradle_no_daemon
+        self.runner_max_workers = runner_max_workers
+        self.audit_cache_dir = Path(audit_cache_dir).expanduser().resolve() if audit_cache_dir is not None else None
 
     def _trusted_env(self) -> dict[str, str]:
         env: dict[str, str] = {}
@@ -240,9 +248,18 @@ class GateRunner:
             "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
             "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+            "BP_GRADLE_MAX_WORKERS", "BP_GRADLE_NO_DAEMON", "BP_MAX_WORKERS", "BP_AUDIT_CACHE_DIR",
         ):
             if key in os.environ:
                 env[key] = os.environ[key]
+        if self.gradle_max_workers is not None:
+            env["BP_GRADLE_MAX_WORKERS"] = str(self.gradle_max_workers)
+        if self.gradle_no_daemon:
+            env["BP_GRADLE_NO_DAEMON"] = "1"
+        if self.runner_max_workers is not None:
+            env["BP_MAX_WORKERS"] = str(self.runner_max_workers)
+        if self.audit_cache_dir is not None:
+            env["BP_AUDIT_CACHE_DIR"] = str(self.audit_cache_dir)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
 

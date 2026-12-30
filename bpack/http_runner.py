@@ -239,7 +239,7 @@ def run_http(
     has_kafka_downstream = bool(kafka_downstream_faces(boundary))
     has_tcp_downstream = bool(tcp_downstream_faces(boundary))
     host = "127.0.0.1"
-    workers = _resolve_max_workers(len(trace_list), max_workers)
+    workers = _resolve_max_workers(len(trace_list), max_workers, cfg)
     batch_verify = verify_state and not has_inside and workers > 1
 
     def _run_one(trace, seed_cache: SeedCache | None) -> dict:

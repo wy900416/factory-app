@@ -244,6 +244,235 @@ def _inspect_contract_scope(wt: Path, feature_id: str) -> dict[str, Any] | None:
     }
 
 
+_VALID_UPSTREAM_PROTOCOLS = frozenset({"cli", "http", "kafka"})
+
+
+def _has_existing_contract_draft(wt: Path, feature_id: str) -> bool:
+    fdir = wt / "specs" / feature_id
+    if (fdir / "behaviors.yaml").is_file() or (fdir / "runner.yaml").is_file():
+        return True
+    systems_dir = wt / "specs" / "systems"
+    return systems_dir.is_dir() and any(systems_dir.glob("*.yaml"))
+
+
+def _read_draft_inventory(wt: Path, feature_id: str) -> dict[str, Any]:
+    fdir = wt / "specs" / feature_id
+    existing_files: list[str] = []
+    boundary_files: list[str] = []
+    draft_protos: set[str] = set()
+    draft_ops_by_proto: dict[str, set[str]] = {}
+    draft_downstream: list[dict[str, str]] = []
+    seen_down: set[tuple[str, str]] = set()
+    draft_behaviors: list[dict[str, str]] = []
+    trace_count = 0
+    runner_summary: dict[str, Any] = {}
+
+    beh_path = fdir / "behaviors.yaml"
+    boundary_ref = ""
+    if beh_path.is_file():
+        existing_files.append(f"specs/{feature_id}/behaviors.yaml")
+        try:
+            pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+            if isinstance(pack, dict):
+                boundary_ref = str(pack.get("boundary") or "").strip()
+                for beh in pack.get("behaviors") or []:
+                    if isinstance(beh, dict) and beh.get("id"):
+                        draft_behaviors.append({
+                            "id": str(beh["id"]),
+                            "title": str(beh.get("title") or "").strip(),
+                            "verifier": str(beh.get("verifier") or "trace").strip().lower(),
+                        })
+        except Exception:  # noqa: BLE001
+            pass
+
+    systems_dir = wt / "specs" / "systems"
+    if systems_dir.is_dir():
+        parsed_boundaries: list[tuple[str, dict[str, Any]]] = []
+        matched_boundaries: list[tuple[str, dict[str, Any]]] = []
+        for b_file in sorted(systems_dir.glob("*.yaml")):
+            rel_b = f"specs/systems/{b_file.name}"
+            boundary_files.append(rel_b)
+            existing_files.append(rel_b)
+            try:
+                b_doc = yaml.safe_load(b_file.read_text(encoding="utf-8")) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(b_doc, dict):
+                continue
+            parsed_boundaries.append((rel_b, b_doc))
+            if boundary_ref and f"{b_doc.get('system')}@{b_doc.get('version')}" == boundary_ref:
+                matched_boundaries.append((rel_b, b_doc))
+
+        active_boundaries = matched_boundaries or parsed_boundaries
+        for _, b_doc in active_boundaries:
+            faces = b_doc.get("faces") or {}
+            if not isinstance(faces, dict):
+                continue
+            for face in faces.get("upstream") or []:
+                if not isinstance(face, dict):
+                    continue
+                proto = str(face.get("protocol") or "").strip().lower()
+                if proto:
+                    draft_protos.add(proto)
+                for op in face.get("operations") or []:
+                    op_s = str(op).strip()
+                    if proto and op_s:
+                        draft_ops_by_proto.setdefault(proto, set()).add(op_s)
+            for ds in faces.get("downstream") or []:
+                if not isinstance(ds, dict):
+                    continue
+                d_name = str(ds.get("name") or "").strip()
+                d_kind = str(ds.get("kind") or "").strip()
+                if d_name and (d_name, d_kind) not in seen_down:
+                    seen_down.add((d_name, d_kind))
+                    draft_downstream.append({"name": d_name, "kind": d_kind})
+
+    corpus_path = fdir / "corpus.jsonl"
+    if corpus_path.is_file():
+        existing_files.append(f"specs/{feature_id}/corpus.jsonl")
+        try:
+            trace_count = sum(
+                1 for line in corpus_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            )
+        except OSError:
+            trace_count = 0
+
+    runner_path = fdir / "runner.yaml"
+    if runner_path.is_file():
+        existing_files.append(f"specs/{feature_id}/runner.yaml")
+        try:
+            rdoc = yaml.safe_load(runner_path.read_text(encoding="utf-8")) or {}
+            if isinstance(rdoc, dict):
+                for key in ("source", "root", "build_cwd", "build", "test_cwd", "test_command", "protocol"):
+                    if key in rdoc and rdoc[key] is not None:
+                        runner_summary[key] = rdoc[key]
+        except Exception:  # noqa: BLE001
+            pass
+
+    if (fdir / "spec.md").is_file():
+        existing_files.append(f"specs/{feature_id}/spec.md")
+
+    changes_dir = wt / "changes"
+    if changes_dir.is_dir():
+        for cf in sorted(changes_dir.glob("*.yaml")):
+            existing_files.append(f"changes/{cf.name}")
+
+    return {
+        "existing_files": existing_files,
+        "boundary_files": boundary_files,
+        "draft_protos": draft_protos,
+        "draft_ops_by_proto": draft_ops_by_proto,
+        "draft_downstream": draft_downstream,
+        "draft_behaviors": draft_behaviors,
+        "trace_count": trace_count,
+        "runner_summary": runner_summary,
+    }
+
+
+def _capture_preserved_interfaces(state: RunState, wt: Path) -> dict[str, Any]:
+    """Capture and lock verified discovered interfaces immediately after each driver run."""
+    assert state.feature_id is not None
+    disc = state.metadata.get("discovered_surface")
+    disc = disc if isinstance(disc, dict) else {}
+    known_real_protos = {str(p).strip().lower() for p in (disc.get("protocols") or ()) if str(p).strip()}
+    known_real_ops_by_proto: dict[str, set[str]] = {}
+    for proto, ops in (disc.get("operations_by_protocol") or {}).items():
+        p_key = str(proto).strip().lower()
+        clean_ops = {str(op).strip() for op in (ops or ()) if str(op).strip()}
+        if p_key and clean_ops:
+            known_real_ops_by_proto[p_key] = clean_ops
+    known_real_ops = {
+        f"{proto}:{op}"
+        for proto, ops in known_real_ops_by_proto.items()
+        for op in ops
+    }
+
+    inv = _read_draft_inventory(wt, state.feature_id)
+    prev = state.metadata.get("preserved_interfaces")
+    prev = prev if isinstance(prev, dict) else {}
+
+    draft_protos: set[str] = inv["draft_protos"]
+    draft_ops_by_proto: dict[str, set[str]] = inv["draft_ops_by_proto"]
+    draft_ops_flat = {
+        f"{proto}:{op}"
+        for proto, ops in draft_ops_by_proto.items()
+        for op in ops
+    }
+
+    if known_real_protos:
+        verified_draft_protos = draft_protos & known_real_protos
+    else:
+        verified_draft_protos = draft_protos & _VALID_UPSTREAM_PROTOCOLS
+
+    prev_locked_protos = {str(p).strip().lower() for p in (prev.get("locked_protocols") or ()) if str(p).strip()}
+    locked_protos = sorted(known_real_protos | prev_locked_protos | verified_draft_protos)
+
+    established_ops_by_proto: dict[str, list[str]] = {}
+    prev_est_ops = prev.get("established_operations_by_protocol") or {}
+    all_proto_keys = sorted(
+        set(known_real_ops_by_proto) | set(prev_est_ops) | set(verified_draft_protos)
+    )
+    for proto in all_proto_keys:
+        merged_ops = set(known_real_ops_by_proto.get(proto) or ())
+        merged_ops.update(str(op).strip() for op in (prev_est_ops.get(proto) or ()) if str(op).strip())
+        if known_real_ops_by_proto:
+            merged_ops.update(draft_ops_by_proto.get(proto, set()) & known_real_ops_by_proto.get(proto, set()))
+        if merged_ops:
+            established_ops_by_proto[proto] = sorted(merged_ops)
+
+    draft_extra_ops: list[str] = []
+    for proto in sorted(draft_ops_by_proto):
+        real_for_proto = known_real_ops_by_proto.get(proto, set())
+        for op in sorted(draft_ops_by_proto[proto]):
+            if op not in real_for_proto:
+                draft_extra_ops.append(f"{proto}:{op}")
+
+    # Merge downstream faces across prior preserved inventory and current draft.
+    merged_downstream: list[dict[str, str]] = []
+    seen_ds: set[tuple[str, str]] = set()
+    for src_list in (prev.get("downstream") or (), inv["draft_downstream"]):
+        for item in src_list:
+            if not isinstance(item, dict):
+                continue
+            d_name = str(item.get("name") or "").strip()
+            d_kind = str(item.get("kind") or "").strip()
+            if d_name and (d_name, d_kind) not in seen_ds:
+                seen_ds.add((d_name, d_kind))
+                merged_downstream.append({"name": d_name, "kind": d_kind})
+
+    # Early verified scope ratchet lock: lock only verified protocols/operations so typos remain fixable.
+    prev_ratchet = state.metadata.get("scope_ratchet")
+    prev_ratchet = prev_ratchet if isinstance(prev_ratchet, dict) else {}
+    ratchet_protos = sorted(
+        set(prev_ratchet.get("protocols") or ()) | verified_draft_protos
+    )
+    ratchet_ops = sorted(
+        set(prev_ratchet.get("operations") or ()) | (draft_ops_flat & known_real_ops)
+    )
+    if ratchet_protos or ratchet_ops or prev_ratchet:
+        state.metadata["scope_ratchet"] = {
+            "protocols": ratchet_protos,
+            "operations": ratchet_ops,
+            "requirements": list(prev_ratchet.get("requirements") or ()),
+            "behavior_count": int(prev_ratchet.get("behavior_count") or 0),
+        }
+
+    preserved = {
+        "locked_protocols": locked_protos,
+        "established_operations_by_protocol": established_ops_by_proto,
+        "draft_extra_operations": draft_extra_ops,
+        "downstream": merged_downstream,
+        "boundary_files": inv["boundary_files"],
+        "existing_files": inv["existing_files"],
+        "draft_behaviors": inv["draft_behaviors"],
+        "trace_count": inv["trace_count"],
+        "runner_summary": inv["runner_summary"],
+    }
+    state.metadata["preserved_interfaces"] = preserved
+    return preserved
+
+
 class Orchestrator:
     """Slim fail-closed state machine with single-stage contract landing."""
 
@@ -266,6 +495,10 @@ class Orchestrator:
             config.bp_home,
             bp_commit=config.bp_commit,
             bp_pin_strict=config.bp_pin_strict,
+            gradle_max_workers=config.policy.gradle_max_workers,
+            gradle_no_daemon=config.policy.gradle_no_daemon,
+            runner_max_workers=config.policy.runner_max_workers,
+            audit_cache_dir=self.store.state_base / "cache" / "audit",
         )
         self.ws = workspace or WorkspaceManager(
             self.repo_root,
@@ -694,6 +927,75 @@ class Orchestrator:
     # Internal stages
     # ------------------------------------------------------------------
 
+    def _format_established_scope_markdown(self, wt: Path, feature_id: str, state: RunState) -> str:
+        preserved = state.metadata.get("preserved_interfaces")
+        if not isinstance(preserved, dict):
+            preserved = _capture_preserved_interfaces(state, wt)
+        inv = _read_draft_inventory(wt, feature_id)
+        disc = state.metadata.get("discovered_surface")
+        disc = disc if isinstance(disc, dict) else {}
+
+        lines = ["## Established Interface & Contract Inventory (Must Be Preserved)", ""]
+        existing_files = inv["existing_files"] or list(preserved.get("existing_files") or ())
+        if existing_files:
+            lines.append(
+                f"- **Existing contract files on disk** (behaviors={len(inv['draft_behaviors'])}, "
+                f"traces={inv['trace_count']}): " + ", ".join(f"`{p}`" for p in existing_files)
+            )
+
+        locked_protos = list(preserved.get("locked_protocols") or ())
+        if locked_protos:
+            lines.append("- **Locked upstream protocols (MUST keep)**: " + ", ".join(f"`{p}`" for p in locked_protos))
+
+        est_ops = preserved.get("established_operations_by_protocol") or {}
+        for proto in ("http", "kafka", "cli"):
+            ops = est_ops.get(proto) or []
+            if ops:
+                lines.append(
+                    f"- **Locked `{proto}` operations ({len(ops)})**: "
+                    + ", ".join(f"`{op}`" for op in ops)
+                )
+
+        extra_ops = preserved.get("draft_extra_operations") or []
+        if extra_ops:
+            lines.append(
+                "- **Additional drafted operations (fix typos if unrecognized, preserve real ones)**: "
+                + ", ".join(f"`{op}`" for op in extra_ops[:12])
+            )
+
+        downstream_items = list(preserved.get("downstream") or ())
+        disc_down = disc.get("downstream_hints") or ()
+        if downstream_items or disc_down:
+            ds_labels = [f"`{d['name']}` ({d.get('kind', '')})" for d in downstream_items]
+            if not ds_labels:
+                ds_labels = [f"`{d.get('kind', '')}`: {d.get('detail', '')}" for d in disc_down[:8]]
+            lines.append("- **Established downstream dependencies**: " + ", ".join(ds_labels))
+
+        build_info = disc.get("build_info") or {}
+        if isinstance(build_info, dict) and build_info:
+            lines += [
+                "",
+                "### Auto-Discovered Build, Wrapper & Report Settings",
+                f"- `root`: `{build_info.get('root', '.')}`, `build_cwd`: `{build_info.get('build_cwd', '.')}`, `test_cwd`: `{build_info.get('test_cwd', '.')}`",
+                f"- `build`: `{build_info.get('suggested_build_cmd', [])}`, `source`: `{build_info.get('suggested_source', '')}`",
+                f"- `test_command`: `{build_info.get('suggested_test_cmd', [])}`",
+                f"- JUnit XML report directories: `{build_info.get('junit_report_dirs', [])}`",
+            ]
+            if self.config.policy.gradle_max_workers is not None:
+                lines.append(f"- Configured `gradle_max_workers`: `{self.config.policy.gradle_max_workers}`")
+
+        draft_behs = inv["draft_behaviors"] or list(preserved.get("draft_behaviors") or ())
+        if draft_behs:
+            lines += ["", "### Current Drafted Behaviors"]
+            for beh in draft_behs[:25]:
+                verifier = beh.get("verifier") or "trace"
+                title = f" — {beh['title']}" if beh.get("title") else ""
+                lines.append(f"- `{beh['id']}` (`{verifier}`){title}")
+            if len(draft_behs) > 25:
+                lines.append(f"- ... and {len(draft_behs) - 25} more behavior(s)")
+
+        return "\n".join(lines)
+
     def _run_adopt_contract_loop(self, state: RunState, wt: Path) -> RunState:
         assert state.feature_id is not None and state.source_path is not None
         change_id = str(state.metadata.get("change_id") or _next_change_id(wt))
@@ -704,16 +1006,36 @@ class Orchestrator:
         while state.contract_attempts < max_attempts:
             state.contract_attempts += 1
             attempt = state.contract_attempts
-            discover_prompt = self.gate.discover(wt, state.feature_id, source=state.source_path)
-            prompt = render_prompt(
-                "adopt.md",
-                {
-                    "DISCOVER_PROMPT": discover_prompt,
-                    "FEATURE_ID": state.feature_id,
-                    "CHANGE_ID": change_id,
-                    "FEEDBACK": f"\n\n{feedback}" if feedback else "",
-                },
+            answers_block = (
+                "\n\n## Human Decisions\n\n" + "\n".join(f"- {k}: {v}" for k, v in sorted(state.answers.items()))
+                if state.answers
+                else ""
             )
+            combined_feedback = f"{feedback}{answers_block}"
+            if attempt >= 2 and _has_existing_contract_draft(wt, state.feature_id):
+                established_scope = self._format_established_scope_markdown(wt, state.feature_id, state)
+                prompt = render_prompt(
+                    "adopt_repair.md",
+                    {
+                        "ATTEMPT": str(attempt),
+                        "SOURCE_PATH": state.source_path,
+                        "FEATURE_ID": state.feature_id,
+                        "CHANGE_ID": change_id,
+                        "ESTABLISHED_SCOPE": established_scope,
+                        "FEEDBACK": f"\n\n{combined_feedback}" if combined_feedback else "",
+                    },
+                )
+            else:
+                discover_prompt = self.gate.discover(wt, state.feature_id, source=state.source_path)
+                prompt = render_prompt(
+                    "adopt.md",
+                    {
+                        "DISCOVER_PROMPT": discover_prompt,
+                        "FEATURE_ID": state.feature_id,
+                        "CHANGE_ID": change_id,
+                        "FEEDBACK": f"\n\n{combined_feedback}" if combined_feedback else "",
+                    },
+                )
             self.store.write_prompt(state.run_id, f"adopt-{attempt}.md", prompt)
             transcript = self.store.transcript_path(state.run_id, f"adopt-{attempt}.log")
             task = AgentTask(
@@ -753,6 +1075,10 @@ class Orchestrator:
                 state.metadata["contract_feedback"] = feedback
                 self.store.save_state(state)
                 continue
+
+            # Preserve verified discovered interfaces immediately, even if check-contract fails.
+            _capture_preserved_interfaces(state, wt)
+            self.store.save_state(state)
 
             self._emit_progress(f"checking contract for {state.feature_id}...")
             check = self.gate.check_contract(wt, [state.feature_id])

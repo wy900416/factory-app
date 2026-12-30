@@ -6,7 +6,7 @@ import hashlib
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -37,6 +37,54 @@ _BUILD_IGNORE_DIRS = frozenset({
     ".git", ".factory", "target", "build", "dist", "out",
     "node_modules", ".gradle", "__pycache__", ".venv", "venv",
 })
+_GRADLE_EXECUTABLES = frozenset({
+    "gradle", "gradlew", "gradle.bat", "gradlew.bat", "gradlew.cmd",
+})
+
+
+def apply_gradle_settings(
+    cmd: Sequence[str],
+    runner_config: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Append `--max-workers=<N>` and `--no-daemon` to Gradle commands when configured."""
+    tokens = [str(x) for x in cmd]
+    if not tokens:
+        return []
+    first_name = Path(tokens[0]).name.lower()
+    is_gradle = first_name in _GRADLE_EXECUTABLES or (
+        first_name in ("sh", "bash")
+        and len(tokens) >= 2
+        and Path(tokens[1]).name.lower() in _GRADLE_EXECUTABLES
+    )
+    if not is_gradle:
+        return tokens
+
+    cfg = runner_config if isinstance(runner_config, Mapping) else {}
+    raw_workers = cfg.get("gradle_max_workers")
+    if raw_workers is None:
+        env_workers = os.environ.get("BP_GRADLE_MAX_WORKERS", "").strip()
+        if env_workers:
+            try:
+                raw_workers = int(env_workers)
+            except ValueError:
+                raw_workers = None
+    if not isinstance(raw_workers, bool) and raw_workers is not None:
+        try:
+            workers = int(raw_workers)
+        except (TypeError, ValueError):
+            workers = 0
+        if workers >= 1 and not any(t == "--max-workers" or t.startswith("--max-workers=") for t in tokens):
+            tokens.append(f"--max-workers={workers}")
+
+    raw_no_daemon = cfg.get("gradle_no_daemon")
+    if raw_no_daemon is None:
+        no_daemon = os.environ.get("BP_GRADLE_NO_DAEMON", "").strip().lower() in ("1", "true", "yes")
+    else:
+        no_daemon = bool(raw_no_daemon)
+    if no_daemon and "--no-daemon" not in tokens and "--daemon" not in tokens:
+        tokens.append("--no-daemon")
+
+    return tokens
 
 
 class RunnerError(ValueError):
@@ -170,9 +218,10 @@ def ensure_contract_built(
             need_build = True
 
     if need_build:
+        effective_build_cmd = apply_gradle_settings(build_cmd, contract.runner)
         try:
             proc = subprocess.run(
-                build_cmd,
+                effective_build_cmd,
                 cwd=str(build_cwd),
                 env=build_env(),
                 capture_output=True,
@@ -185,11 +234,11 @@ def ensure_contract_built(
         except subprocess.TimeoutExpired as exc:
             raise RunnerError(
                 f"{contract.feature_id}: runner.yaml build timed out after {contract.build_timeout:g}s: "
-                f"{' '.join(build_cmd)}"
+                f"{' '.join(effective_build_cmd)}"
             ) from exc
         except OSError as exc:
             raise RunnerError(
-                f"{contract.feature_id}: could not execute runner.yaml build {build_cmd[0]!r}: {exc}"
+                f"{contract.feature_id}: could not execute runner.yaml build {effective_build_cmd[0]!r}: {exc}"
             ) from exc
         if proc.returncode != 0:
             raw_detail = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"exit {proc.returncode}"
@@ -201,11 +250,27 @@ def ensure_contract_built(
     return contract.resolve_source_path(ws)
 
 
-def _resolve_max_workers(count: int, max_workers: int | None) -> int:
+def _resolve_max_workers(
+    count: int,
+    max_workers: int | None,
+    runner_config: Mapping[str, Any] | None = None,
+) -> int:
     if count <= 1:
         return 1
     if max_workers is not None:
         return max(1, min(count, int(max_workers)))
+    if isinstance(runner_config, Mapping) and runner_config.get("max_workers") is not None:
+        raw_cfg_mw = runner_config.get("max_workers")
+        if not isinstance(raw_cfg_mw, bool):
+            return max(1, min(count, int(raw_cfg_mw)))
+    env_mw = os.environ.get("BP_MAX_WORKERS", "").strip()
+    if env_mw:
+        try:
+            parsed_mw = int(env_mw)
+            if parsed_mw >= 1:
+                return max(1, min(count, parsed_mw))
+        except ValueError:
+            pass
     return max(1, min(count, os.cpu_count() or 1))
 
 
@@ -259,7 +324,7 @@ def run_cli(
     has_downstream = bool(http_downstream_faces(boundary))
     has_kafka_downstream = bool(kafka_downstream_faces(boundary))
     has_tcp_downstream = bool(tcp_downstream_faces(boundary))
-    workers = _resolve_max_workers(len(trace_list), max_workers)
+    workers = _resolve_max_workers(len(trace_list), max_workers, cfg)
     batch_verify = verify_state and not has_inside and workers > 1
 
     def _run_one(trace: Trace, seed_cache: SeedCache | None) -> dict:

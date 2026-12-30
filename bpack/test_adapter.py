@@ -16,16 +16,121 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bpack.discovery import _load_spring_properties, _strip_java_comments
+from bpack.discovery import (
+    _iter_spring_property_files,
+    _load_spring_properties,
+    _strip_java_comments,
+    detect_gradle_build_dir_name,
+)
 from bpack.services import ExternalServicesContext
+
+_AUDIT_MEM_CACHE_MAX = 128
+_AUDIT_MEM_CACHE: dict[str, tuple[str, ...]] = {}
+_AUDIT_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def clear_audit_cache() -> None:
+    """Clear in-memory static audit cache and reset hit/miss stats."""
+    _AUDIT_MEM_CACHE.clear()
+    _AUDIT_CACHE_STATS["hits"] = 0
+    _AUDIT_CACHE_STATS["misses"] = 0
+
+
+def audit_cache_stats() -> dict[str, int]:
+    """Return a copy of in-process static audit cache statistics."""
+    return dict(_AUDIT_CACHE_STATS)
+
+
+def _compute_audit_cache_key(
+    adapter_behs: list[dict[str, Any]],
+    scan_root: Path,
+    ws: Path,
+    source_files: Sequence[Path],
+) -> str:
+    h = hashlib.sha256()
+    h.update(b"bpack-audit-v1\0")
+    h.update(json.dumps(adapter_behs, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    h.update(b"\0")
+    try:
+        rel_scan = scan_root.resolve().relative_to(ws.resolve()).as_posix() or "."
+    except ValueError:
+        rel_scan = str(scan_root.resolve())
+    h.update(rel_scan.encode("utf-8"))
+    h.update(b"\0")
+    seen: set[Path] = set()
+    for fpath in sorted({f.resolve() for f in source_files}):
+        if fpath in seen:
+            continue
+        seen.add(fpath)
+        try:
+            data = fpath.read_bytes()
+        except OSError:
+            continue
+        try:
+            rel = fpath.relative_to(ws.resolve()).as_posix()
+        except ValueError:
+            rel = str(fpath)
+        h.update(f"{rel}:{len(data)}:".encode("utf-8"))
+        h.update(hashlib.sha256(data).digest())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _store_mem_cache(key: str, errors: tuple[str, ...]) -> None:
+    if len(_AUDIT_MEM_CACHE) >= _AUDIT_MEM_CACHE_MAX and key not in _AUDIT_MEM_CACHE:
+        oldest = next(iter(_AUDIT_MEM_CACHE))
+        _AUDIT_MEM_CACHE.pop(oldest, None)
+    _AUDIT_MEM_CACHE[key] = errors
+
+
+def _read_disk_audit_cache(key: str) -> tuple[str, ...] | None:
+    raw_dir = os.environ.get("BP_AUDIT_CACHE_DIR", "").strip()
+    if not raw_dir:
+        return None
+    cache_file = Path(raw_dir) / f"{key}.json"
+    if not cache_file.is_file():
+        return None
+    try:
+        doc = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(doc, dict) and isinstance(doc.get("errors"), list):
+        return tuple(str(x) for x in doc["errors"])
+    return None
+
+
+def _write_disk_audit_cache(key: str, errors: Sequence[str]) -> None:
+    raw_dir = os.environ.get("BP_AUDIT_CACHE_DIR", "").strip()
+    if not raw_dir:
+        return
+    cache_dir = Path(raw_dir)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"version": 1, "errors": list(errors)}, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=".audit-", suffix=".tmp", dir=str(cache_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, cache_dir / f"{key}.json")
+        except OSError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 _SKIP_SCAN_DIRS = frozenset({
     ".git", ".factory", "target", "build", "dist", "out",
@@ -437,28 +542,13 @@ def _operation_anchor_satisfied(
     return False
 
 
-def audit_mapped_tests(contract, workspace_root: str | Path) -> list[str]:
-    """Audit every `verifier: test-adapter` behavior for genuine assertions & operation anchors."""
-    ws = Path(workspace_root).resolve()
-    adapter_behs = mapped_test_behaviors(contract.pack)
-    if not adapter_behs:
-        return []
-
-    run_root = contract.resolve_run_root(ws)
-    scan_root = run_root if run_root.is_dir() else ws
-    test_files = _iter_source_files(scan_root, ws, tests_only=True)
-    if scan_root != ws:
-        for extra in _iter_source_files(ws, ws, tests_only=True):
-            if extra not in test_files:
-                test_files.append(extra)
-    main_files = _iter_source_files(scan_root, ws, tests_only=False)
-
-    props = _load_spring_properties(scan_root)
-    props_reverse: dict[str, set[str]] = {}
-    for k, v in props.items():
-        if v:
-            props_reverse.setdefault(v.strip(), set()).add(k)
-
+def _run_audit_on_files(
+    adapter_behs: list[dict[str, Any]],
+    test_files: Sequence[Path],
+    main_files: Sequence[Path],
+    props_reverse: dict[str, set[str]],
+    ws: Path,
+) -> tuple[list[str], bool]:
     # Pre-parse Java/Kotlin test files once
     java_cache: list[tuple[Path, str, dict[str, tuple[str, str]]]] = []
     py_files: list[Path] = []
@@ -473,6 +563,7 @@ def audit_mapped_tests(contract, workspace_root: str | Path) -> list[str]:
             py_files.append(tf)
 
     errors: list[str] = []
+    any_unfound_selector = False
     seen_test_op_signatures: dict[tuple[tuple[str, ...], tuple[str, ...]], str] = {}
 
     for beh in adapter_behs:
@@ -544,6 +635,7 @@ def audit_mapped_tests(contract, workspace_root: str | Path) -> list[str]:
                         break
 
             if not found:
+                any_unfound_selector = True
                 errors.append(f"{bid}: mapped test {raw_sel!r} not found in test source files")
                 continue
             if is_skipped:
@@ -573,6 +665,77 @@ def audit_mapped_tests(contract, workspace_root: str | Path) -> list[str]:
                     f"declared operation {op!r}"
                 )
 
+    return errors, any_unfound_selector
+
+
+def audit_mapped_tests(contract, workspace_root: str | Path) -> list[str]:
+    """Audit every `verifier: test-adapter` behavior for genuine assertions & operation anchors."""
+    ws = Path(workspace_root).resolve()
+    adapter_behs = mapped_test_behaviors(contract.pack)
+    if not adapter_behs:
+        return []
+
+    run_root = contract.resolve_run_root(ws)
+    scan_root = run_root if run_root.is_dir() else ws
+    local_test_files = _iter_source_files(scan_root, ws, tests_only=True)
+    main_files = _iter_source_files(scan_root, ws, tests_only=False)
+    prop_files = _iter_spring_property_files(scan_root)
+
+    primary_key = _compute_audit_cache_key(
+        adapter_behs, scan_root, ws, [*local_test_files, *main_files, *prop_files]
+    )
+    cached = _AUDIT_MEM_CACHE.get(primary_key)
+    if cached is not None:
+        _AUDIT_CACHE_STATS["hits"] += 1
+        return list(cached)
+    disk_cached = _read_disk_audit_cache(primary_key)
+    if disk_cached is not None:
+        _store_mem_cache(primary_key, disk_cached)
+        _AUDIT_CACHE_STATS["hits"] += 1
+        return list(disk_cached)
+
+    props = _load_spring_properties(scan_root)
+    props_reverse: dict[str, set[str]] = {}
+    for k, v in props.items():
+        if v:
+            props_reverse.setdefault(v.strip(), set()).add(k)
+
+    errors, any_unfound_selector = _run_audit_on_files(
+        adapter_behs, local_test_files, main_files, props_reverse, ws
+    )
+
+    if any_unfound_selector and scan_root != ws:
+        extra_ws_test_files = [
+            extra for extra in _iter_source_files(ws, ws, tests_only=True)
+            if extra not in local_test_files
+        ]
+        if extra_ws_test_files:
+            all_test_files = [*local_test_files, *extra_ws_test_files]
+            fallback_key = _compute_audit_cache_key(
+                adapter_behs, scan_root, ws, [*all_test_files, *main_files, *prop_files]
+            )
+            fb_cached = _AUDIT_MEM_CACHE.get(fallback_key)
+            if fb_cached is not None:
+                _AUDIT_CACHE_STATS["hits"] += 1
+                return list(fb_cached)
+            fb_disk = _read_disk_audit_cache(fallback_key)
+            if fb_disk is not None:
+                _store_mem_cache(fallback_key, fb_disk)
+                _AUDIT_CACHE_STATS["hits"] += 1
+                return list(fb_disk)
+            fb_errors, _ = _run_audit_on_files(
+                adapter_behs, all_test_files, main_files, props_reverse, ws
+            )
+            _AUDIT_CACHE_STATS["misses"] += 1
+            fb_tuple = tuple(fb_errors)
+            _store_mem_cache(fallback_key, fb_tuple)
+            _write_disk_audit_cache(fallback_key, fb_tuple)
+            return fb_errors
+
+    _AUDIT_CACHE_STATS["misses"] += 1
+    err_tuple = tuple(errors)
+    _store_mem_cache(primary_key, err_tuple)
+    _write_disk_audit_cache(primary_key, err_tuple)
     return errors
 
 
@@ -622,18 +785,92 @@ def _selector_matches_testcase(selector: str, tc: TestCaseResult) -> bool:
     )
 
 
-def parse_junit_xml_reports(
-    report_path: Path,
+def discover_junit_report_paths(
+    test_cwd: Path,
+    run_root: Path,
+    workspace_root: Path,
+    report_path_raw: Any = None,
+) -> list[Path]:
+    """Discover all candidate JUnit XML report files/directories without stopping at the first match."""
+    del workspace_root  # kept for explicit caller clarity; paths stay scoped to test_cwd/run_root
+    paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            paths.append(rp)
+
+    bases = [test_cwd] if run_root.resolve() == test_cwd.resolve() else [test_cwd, run_root]
+    if report_path_raw is not None:
+        if isinstance(report_path_raw, str):
+            raw_items = [report_path_raw.strip()] if report_path_raw.strip() else []
+        elif isinstance(report_path_raw, list):
+            raw_items = [str(x).strip() for x in report_path_raw if isinstance(x, str) and x.strip()]
+        else:
+            raw_items = []
+        if raw_items:
+            for item in raw_items:
+                if any(ch in item for ch in ("*", "?", "[")):
+                    parts = Path(item).parts
+                    prefix_parts: list[str] = []
+                    for part in parts:
+                        if any(ch in part for ch in ("*", "?", "[")):
+                            break
+                        prefix_parts.append(part)
+                    for base in bases:
+                        if prefix_parts:
+                            _add(base / Path(*prefix_parts))
+                        for matched in sorted(base.glob(item)):
+                            _add(matched)
+                else:
+                    if Path(item).is_absolute():
+                        _add(Path(item))
+                    elif run_root.resolve() == test_cwd.resolve():
+                        _add(test_cwd / item)
+                    else:
+                        if (test_cwd / item).exists():
+                            _add(test_cwd / item)
+                        _add(run_root / item)
+            return paths
+
+    search_roots = [run_root] if run_root.resolve() == test_cwd.resolve() else [run_root, test_cwd]
+    for sroot in search_roots:
+        g_build = detect_gradle_build_dir_name(sroot)
+        _add(sroot / "target" / "surefire-reports")
+        _add(sroot / "target" / "failsafe-reports")
+        _add(sroot / "target" / "test-results")
+        _add(sroot / "build" / "test-results")
+        if g_build != "build":
+            _add(sroot / g_build / "test-results")
+        _add(sroot / "test-reports")
+        _add(sroot / "reports" / "junit")
+    return paths
+
+
+def parse_junit_xml_report_paths(
+    report_paths: Sequence[Path],
     *,
     test_behaviors: dict[str, Any] | None = None,
     only_fresh_against: dict[Path, tuple[int, str]] | None = None,
 ) -> list[TestCaseResult]:
-    """Parse one JUnit XML file or all `*.xml` files under a report directory."""
+    """Parse all unique `*.xml` JUnit report files across every path in `report_paths`."""
     xml_files: list[Path] = []
-    if report_path.is_file():
-        xml_files = [report_path.resolve()]
-    elif report_path.is_dir():
-        xml_files = [f.resolve() for f in sorted(report_path.rglob("*.xml")) if f.is_file()]
+    seen_xml: set[Path] = set()
+    for report_path in report_paths:
+        if report_path.is_file():
+            rp = report_path.resolve()
+            if rp not in seen_xml:
+                seen_xml.add(rp)
+                xml_files.append(rp)
+        elif report_path.is_dir():
+            for f in sorted(report_path.rglob("*.xml")):
+                if f.is_file():
+                    rp = f.resolve()
+                    if rp not in seen_xml:
+                        seen_xml.add(rp)
+                        xml_files.append(rp)
     if only_fresh_against is not None:
         fresh: list[Path] = []
         for f in xml_files:
@@ -702,6 +939,20 @@ def parse_junit_xml_reports(
     return cases
 
 
+def parse_junit_xml_reports(
+    report_path: Path,
+    *,
+    test_behaviors: dict[str, Any] | None = None,
+    only_fresh_against: dict[Path, tuple[int, str]] | None = None,
+) -> list[TestCaseResult]:
+    """Parse one JUnit XML file or all `*.xml` files under a report directory."""
+    return parse_junit_xml_report_paths(
+        [report_path],
+        test_behaviors=test_behaviors,
+        only_fresh_against=only_fresh_against,
+    )
+
+
 def _normalize_test_command(raw_cmd: Any) -> list[str]:
     if isinstance(raw_cmd, str):
         return shlex.split(raw_cmd)
@@ -715,7 +966,7 @@ def run_test_adapter(
     workspace_root: str | Path,
 ) -> TestAdapterReport:
     """Execute the `runner.yaml` integration-test adapter + genuine-assertion audit."""
-    from bpack.runner import build_env
+    from bpack.runner import apply_gradle_settings, build_env
 
     ws = Path(workspace_root).resolve()
     runner = contract.runner or {}
@@ -730,6 +981,7 @@ def run_test_adapter(
             exit_code=2,
             detail="runner.yaml missing non-empty `test_command`",
         )
+    cmd = apply_gradle_settings(cmd, runner)
 
     raw_cwd = runner.get("test_cwd") or contract.run_root
     test_cwd = Path(raw_cwd).expanduser()
@@ -756,17 +1008,10 @@ def run_test_adapter(
     # 1. Static source audit of mapped behaviors (assertions + operation anchors)
     audit_errs = audit_mapped_tests(contract, ws)
 
+    run_root = contract.resolve_run_root(ws)
     report_path_raw = runner.get("report_path")
-    candidate_report_paths = (
-        [(test_cwd / str(report_path_raw)).resolve()]
-        if report_path_raw
-        else [
-            test_cwd / "target" / "surefire-reports",
-            test_cwd / "target" / "failsafe-reports",
-            test_cwd / "build" / "test-results" / "test",
-        ]
-    )
-    before_xml = _snapshot_xml_files(candidate_report_paths)
+    pre_report_paths = discover_junit_report_paths(test_cwd, run_root, ws, report_path_raw)
+    before_xml = _snapshot_xml_files(pre_report_paths)
 
     timeout = float(runner.get("test_timeout") or 300.0)
     extra_env = {str(k): str(v) for k, v in (runner.get("env") or {}).items()} if isinstance(runner.get("env"), dict) else {}
@@ -825,22 +1070,12 @@ def run_test_adapter(
 
     cases: list[TestCaseResult] = []
     if adapter == "junit-xml" or report_path_raw or adapter_behs:
-        r_path: Path | None = None
-        if report_path_raw:
-            cand = (test_cwd / str(report_path_raw)).resolve()
-            if cand.exists():
-                r_path = cand
-        else:
-            for cand in candidate_report_paths:
-                if cand.exists():
-                    r_path = cand
-                    break
-        if r_path is not None:
-            cases = parse_junit_xml_reports(
-                r_path,
-                test_behaviors=combined_beh_map,
-                only_fresh_against=before_xml,
-            )
+        post_report_paths = discover_junit_report_paths(test_cwd, run_root, ws, report_path_raw)
+        cases = parse_junit_xml_report_paths(
+            post_report_paths,
+            test_behaviors=combined_beh_map,
+            only_fresh_against=before_xml,
+        )
 
     total = len(cases)
     passed = sum(1 for c in cases if c.status == "passed")
