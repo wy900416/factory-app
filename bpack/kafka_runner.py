@@ -19,6 +19,7 @@ from bpack.kafka_broker import (
 )
 from bpack.replay import ReplayContext, http_downstream_faces
 from bpack.state import SeedCache, inside_stores, observe_state, prepare_trace_workspace
+from bpack.tcp_replay import TcpReplayContext, tcp_downstream_faces
 
 DEFAULT_BOOTSTRAP_ENV = "KAFKA_BOOTSTRAP_SERVERS"
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 5.0
@@ -122,6 +123,7 @@ def run_kafka(
     has_inside = bool(inside_stores(boundary))
     has_http_downstream = bool(http_downstream_faces(boundary))
     has_kafka_downstream = bool(kafka_downstream_faces(boundary))
+    has_tcp_downstream = bool(tcp_downstream_faces(boundary))
     workers = _resolve_max_workers(len(trace_list), max_workers)
     batch_verify = verify_state and not has_inside and workers > 1
 
@@ -129,6 +131,7 @@ def run_kafka(
         messages = _extract_inbound_messages(trace.inbound, trace.id)
         scenario_env, scenario_args, svc_overrides = resolve_scenario_config(trace.env, cfg)
         http_replay = ReplayContext(boundary, trace) if has_http_downstream else None
+        tcp_replay = TcpReplayContext(boundary, trace) if has_tcp_downstream else None
         broker = MockKafkaBroker()
         check_local_state = verify_state and not batch_verify
 
@@ -136,6 +139,7 @@ def run_kafka(
             prepare_trace_workspace(trace, base, boundary, seed_cache=seed_cache) as work_dir,
             broker,
             (http_replay if http_replay is not None else nullcontext({})) as http_env,
+            (tcp_replay if tcp_replay is not None else nullcontext({})) as tcp_env,
         ):
             broker.seed_messages(messages)
             kafka_replay = (
@@ -166,6 +170,8 @@ def run_kafka(
                     trace_env.update(http_env)
                 if kafka_env:
                     trace_env.update(kafka_env)
+                if tcp_env:
+                    trace_env.update(tcp_env)
                 trace_env[bootstrap_env] = bootstrap
 
                 svc_ctx = (
@@ -258,12 +264,14 @@ def run_kafka(
                 }
                 if has_inside:
                     observation["state"] = observe_state(work_dir, boundary)
-                if http_replay is not None or kafka_replay is not None:
+                if http_replay is not None or kafka_replay is not None or tcp_replay is not None:
                     downstream_obs: list[dict[str, Any]] = []
                     if http_replay is not None:
                         downstream_obs.extend(http_replay.recorded_calls())
                     if kafka_replay is not None:
                         downstream_obs.extend(kafka_replay.recorded_messages())
+                    if tcp_replay is not None:
+                        downstream_obs.extend(tcp_replay.recorded_exchanges())
                     observation["downstream"] = downstream_obs
                 return observation
 

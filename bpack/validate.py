@@ -152,6 +152,20 @@ def validate_boundary(boundary: dict) -> list[str]:
                                 errors.append(
                                     f"{where}: `topics` must be a list of non-empty strings"
                                 )
+                    elif kind == "tcp":
+                        addr_env = face.get("addr_env")
+                        port_env = face.get("port_env")
+                        host_env = face.get("host_env")
+                        has_addr = isinstance(addr_env, str) and bool(addr_env.strip())
+                        has_port = isinstance(port_env, str) and bool(port_env.strip())
+                        if not (has_addr or has_port):
+                            errors.append(f"{where}: tcp downstream needs non-empty `addr_env` or `port_env`")
+                        for env_name in (addr_env, port_env, host_env):
+                            if isinstance(env_name, str) and env_name.strip():
+                                if env_name in seen_envs:
+                                    errors.append(f"{where}: duplicate tcp env {env_name!r}")
+                                else:
+                                    seen_envs.add(env_name)
 
     if "outcomes" in boundary:
         outcomes = boundary["outcomes"]

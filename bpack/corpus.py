@@ -149,6 +149,32 @@ def _check_downstream(raw: dict, boundary: dict, where: str) -> list[str]:
             ):
                 errors.append(f"{item_where}: kafka downstream `error_code` must be an integer")
             continue
+        if isinstance(service, str) and declared_kinds.get(service) == "tcp":
+            match = stub.get("match")
+            if match is not None and not isinstance(match, dict):
+                errors.append(f"{item_where}: tcp downstream `match` must be an object")
+            elif isinstance(match, dict):
+                if "hex" in match:
+                    try:
+                        bytes.fromhex(str(match["hex"]).strip())
+                    except ValueError:
+                        errors.append(f"{item_where}: tcp match.hex must be valid hex")
+            respond = stub.get("respond")
+            if not isinstance(respond, dict):
+                errors.append(f"{item_where}: tcp downstream `respond` must be an object")
+            else:
+                if respond.get("fault") is not None and respond.get("fault") != "close":
+                    errors.append(f"{item_where}: tcp respond.fault must be 'close'")
+                if "hex" in respond and respond["hex"] is not None:
+                    try:
+                        bytes.fromhex(str(respond["hex"]).strip())
+                    except ValueError:
+                        errors.append(f"{item_where}: tcp respond.hex must be valid hex")
+                if "delay_ms" in respond:
+                    delay = respond["delay_ms"]
+                    if not isinstance(delay, (int, float)) or isinstance(delay, bool) or delay < 0:
+                        errors.append(f"{item_where}: tcp respond.delay_ms must be a non-negative number")
+            continue
         match = stub.get("match")
         if not isinstance(match, dict):
             errors.append(f"{item_where}: `match` must be an object")
