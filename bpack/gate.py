@@ -215,6 +215,95 @@ def _evaluate_suite_report_merge(suite_rep, manifest: dict | None) -> tuple[bool
     return (not errors), errors
 
 
+def _src_main_diff_stats(repo: Path, base: str, head: str) -> tuple[list[str], int]:
+    """Return `(changed_src_main_files, total_changed_lines)` between `base` and `head`."""
+    proc_names = subprocess.run(
+        ["git", "diff", "--name-only", "-z", base, head],
+        cwd=str(repo), capture_output=True, check=False,
+    )
+    if proc_names.returncode != 0:
+        return [], 0
+    files = [
+        p for p in (item.decode("utf-8", "replace") for item in proc_names.stdout.split(b"\0") if item)
+        if "/src/main/" in f"/{p.replace(chr(92), '/')}"
+    ]
+    if not files:
+        return [], 0
+    proc_num = subprocess.run(
+        ["git", "diff", "--numstat", base, head, "--", *files],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    total_lines = 0
+    if proc_num.returncode == 0:
+        for line in proc_num.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                for tok in parts[:2]:
+                    if tok.isdigit():
+                        total_lines += int(tok)
+    return sorted(files), total_lines
+
+
+def evaluate_contract_red_suite(
+    suite_rep,
+    *,
+    src_main_files: Sequence[str] = (),
+    src_main_lines: int = 0,
+    allow_skeleton: bool = True,
+    skeleton_max_lines: int = 200,
+    skeleton_max_files: int = 10,
+    required_cases: Sequence[str] = (),
+) -> tuple[bool, list[str], str]:
+    """Evaluate a `SuiteExecutionReport` under `mode: contract-red` (Branch A / Branch B).
+
+    Returns `(ok, errors, branch_label)`.
+    """
+    errors: list[str] = []
+    if src_main_files:
+        branch = "branch-a-skeleton"
+        if not allow_skeleton:
+            errors.append(
+                f"Branch B forbids src/main edits in Commit 1, got: {', '.join(src_main_files)}"
+            )
+        if len(src_main_files) > skeleton_max_files:
+            errors.append(
+                f"skeleton touches {len(src_main_files)} file(s), exceeding limit {skeleton_max_files}"
+            )
+        if src_main_lines > skeleton_max_lines:
+            errors.append(
+                f"skeleton diff has {src_main_lines} line(s), exceeding limit {skeleton_max_lines}"
+            )
+    else:
+        branch = "branch-b-no-signature-change"
+
+    if not suite_rep.compile_ok:
+        errors.append("compile_ok=False (compilation failed)")
+    if not suite_rep.report_fresh:
+        errors.append("report_fresh=False (stale report)")
+    if not suite_rep.executed_cases:
+        errors.append("0 executed test cases (fail-closed)")
+    if suite_rep.passed > 0:
+        errors.append(f"contract-red requires passed == 0, got {suite_rep.passed} (false green)")
+    if suite_rep.skipped > 0:
+        errors.append(f"contract-red requires skipped == 0, got {suite_rep.skipped}")
+
+    if required_cases:
+        executed_set = set(suite_rep.executed_cases)
+        missing = [cid for cid in required_cases if cid not in executed_set]
+        if missing:
+            errors.append(f"missing {len(missing)} mapped test case(s): {missing[0]}")
+
+    for c in suite_rep.cases:
+        if c.status in ("failed", "error"):
+            short_exc = c.short_exception_type()
+            if not short_exc or short_exc not in CONTRACT_RED_ALLOWED_EXCEPTIONS:
+                errors.append(
+                    f"{c.case_id}: disallowed failure exception {c.exception_type!r} "
+                    f"(allowed: {sorted(CONTRACT_RED_ALLOWED_EXCEPTIONS)})"
+                )
+    return (not errors), errors, branch
+
+
 def _run_gate_on_root(
     git_root: Path,
     exec_root: Path,
@@ -445,28 +534,17 @@ def _run_gate_on_root(
                     errors=tuple(dict.fromkeys(combined_ta_errs)),
                 ))
             else:
-                # contract-red mode (full 3-branch matrix implemented in Phase 2)
-                red_errs: list[str] = []
-                if not suite_rep.compile_ok:
-                    red_errs.append("compile_ok=False (compilation failed)")
-                if not suite_rep.report_fresh:
-                    red_errs.append("report_fresh=False (stale report)")
-                if suite_rep.passed > 0:
-                    red_errs.append(f"contract-red requires passed == 0, got {suite_rep.passed} (false green)")
-                if suite_rep.skipped > 0:
-                    red_errs.append(f"contract-red requires skipped == 0, got {suite_rep.skipped}")
-                for c in suite_rep.cases:
-                    if c.status in ("failed", "error"):
-                        short_exc = c.short_exception_type()
-                        if short_exc and short_exc not in CONTRACT_RED_ALLOWED_EXCEPTIONS:
-                            red_errs.append(
-                                f"{c.case_id}: disallowed failure exception {c.exception_type!r}"
-                            )
+                src_files, src_lines = _src_main_diff_stats(git_root, base, head or "HEAD") if base else ([], 0)
+                red_ok, red_errs, branch_label = evaluate_contract_red_suite(
+                    suite_rep,
+                    src_main_files=src_files,
+                    src_main_lines=src_lines,
+                )
                 checks.append(GateCheck(
                     name=f"test-adapter:{feature_id}",
-                    ok=not red_errs and bool(suite_rep.executed_cases),
+                    ok=red_ok,
                     detail=(
-                        f"contract-red: {suite_rep.failed + suite_rep.errors} red, "
+                        f"contract-red ({branch_label}): {suite_rep.failed + suite_rep.errors} red, "
                         f"{suite_rep.passed} passed, {suite_rep.skipped} skipped"
                     ),
                     errors=tuple(red_errs),

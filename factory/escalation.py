@@ -161,6 +161,26 @@ def render_escalation_markdown(escalation: Escalation) -> str:
             lines.append(f"| `{bid}` | {title} | {reqs} | {examples} |")
         lines.append("")
 
+    if escalation.details.get("src_main_diff"):
+        lines += [
+            "## Commit 1 `src/main` Skeleton Diff",
+            "",
+            "```diff",
+            str(escalation.details["src_main_diff"]).rstrip(),
+            "```",
+            "",
+        ]
+
+    if escalation.details.get("build_script_diff"):
+        lines += [
+            "## Build Script Diff (Commit 1 Window)",
+            "",
+            "```diff",
+            str(escalation.details["build_script_diff"]).rstrip(),
+            "```",
+            "",
+        ]
+
     if escalation.decisions:
         lines += ["## Decisions Required", ""]
         for dec in escalation.decisions:
@@ -218,6 +238,97 @@ def load_escalation(run_dir: str | Path) -> Escalation | None:
     if not isinstance(data, dict):
         return None
     return Escalation.from_dict(data)
+
+
+def build_test_conflict_escalation(
+    run_id: str,
+    *,
+    conflict_file: str,
+    conflict_behavior: str,
+    diff_summary: str = "",
+) -> Escalation:
+    """Create a structured `TEST_CONFLICT` Escalation for a Tier-2 existing test."""
+    return Escalation(
+        run_id=run_id,
+        reason="TEST_CONFLICT",
+        summary=f"Existing Tier-2 test `{conflict_file}` conflicts with `{conflict_behavior}`",
+        decisions=(
+            DecisionItem(
+                id="TC-001",
+                behavior=conflict_behavior,
+                question=f"Allow editing or removing existing Tier-2 test `{conflict_file}`?",
+                options=(
+                    DecisionOption(
+                        id="APPROVE",
+                        label=f"Approve via --approve-test-edit {conflict_file} --reason '...'",
+                    ),
+                    DecisionOption(
+                        id="REJECT",
+                        label="Keep existing test untouched and fix implementation instead",
+                    ),
+                ),
+            ),
+        ),
+        details={
+            "conflict_file": conflict_file,
+            "conflict_behavior": conflict_behavior,
+            "diff_summary": diff_summary,
+        },
+    )
+
+
+def record_approved_test_edit(
+    repo_root: str | Path,
+    change_rel_path: str,
+    *,
+    test_path: str,
+    conflict_behavior: str = "",
+    approved_by: str = "",
+    reason: str = "",
+    approved_at: str | None = None,
+) -> dict[str, Any]:
+    """Append an `approved_test_edits` audit entry into `changes/CHG-*.yaml`."""
+    from factory.models import utc_now_iso
+
+    repo = Path(repo_root).resolve()
+    chg_file = repo / change_rel_path
+    if chg_file.is_file():
+        data = yaml.safe_load(chg_file.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{change_rel_path}: must be a YAML mapping")
+    else:
+        chg_file.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "change": Path(change_rel_path).stem,
+            "kind": "test-escalation",
+            "status": "accepted",
+            "behaviors": [conflict_behavior] if conflict_behavior else [],
+            "reason": reason or f"Approved Tier-2 test edit for {test_path}",
+            "owner": approved_by or "unassigned",
+            "declared_at": (approved_at or utc_now_iso())[:10],
+            "approved_test_edits": [],
+        }
+
+    norm_path = test_path.replace("\\", "/").lstrip("./")
+    entry: dict[str, Any] = {
+        "path": norm_path,
+        "conflict_behavior": conflict_behavior,
+        "approved_by": approved_by or "unassigned",
+        "approved_at": approved_at or utc_now_iso(),
+        "reason": reason,
+    }
+    edits = data.get("approved_test_edits")
+    if not isinstance(edits, list):
+        edits = []
+    if not any(isinstance(e, dict) and e.get("path") == norm_path for e in edits):
+        edits.append(entry)
+    data["approved_test_edits"] = edits
+    chg_file.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return entry
 
 
 def parse_answers(raw_answers: Sequence[str]) -> dict[str, str]:

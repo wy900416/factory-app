@@ -15,7 +15,7 @@ if __name__ == "__main__" and __package__ in (None, ""):
 
 from factory import __version__
 from factory.config import ConfigError, DELIVER_MODES, init_config_file, load_config
-from factory.escalation import load_escalation, parse_answers
+from factory.escalation import load_escalation, parse_answers, record_approved_test_edit
 from factory.gate import GateError
 from factory.models import MODES, RunState
 from factory.orchestrator import Orchestrator
@@ -133,14 +133,58 @@ def cmd_approve(args: argparse.Namespace) -> int:
     root = Path(args.repo).expanduser().resolve()
     cfg = load_config(root, args.config)
     answers = parse_answers(args.answer)
-    if not answers and not args.accept_chg:
-        raise ValueError("pass --accept-chg and/or at least one --answer ID=VALUE")
+    approve_edits = list(args.approve_test_edit or [])
+    if not answers and not args.accept_chg and not approve_edits:
+        raise ValueError("pass --accept-chg, --approve-test-edit PATH, and/or at least one --answer ID=VALUE")
+    if approve_edits:
+        store = RunStore(root)
+        st = store.load_state(args.run_id)
+        chg_path = st.change_path or f"changes/CHG-{args.run_id}.yaml"
+        recorded: list[dict[str, Any]] = []
+        for test_path in approve_edits:
+            recorded.append(
+                record_approved_test_edit(
+                    root,
+                    chg_path,
+                    test_path=test_path,
+                    conflict_behavior=str(st.feature_id or ""),
+                    approved_by=cfg.owner,
+                    reason=args.reason or "",
+                )
+            )
+        st.metadata["approved_test_edits"] = [
+            *list(st.metadata.get("approved_test_edits") or []),
+            *[e["path"] for e in recorded],
+        ]
+        st.change_path = chg_path
+        st.touch()
+        store.save_state(st)
+        if not answers and not args.accept_chg:
+            _emit(
+                {"run": args.run_id, "change": chg_path, "approved_test_edits": recorded},
+                as_json=args.json,
+                text=f"recorded {len(recorded)} approved test edit(s) in {chg_path}",
+            )
+            return 0
     state = Orchestrator(root, cfg).approve(
         args.run_id,
         answers=answers,
         accept_chg=args.accept_chg,
     )
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
+    return 0
+
+
+def cmd_refresh_contract(args: argparse.Namespace) -> int:
+    root = Path(args.repo).expanduser().resolve()
+    cfg = load_config(root, args.config)
+    feature = args.feature
+    msg = (
+        f"Contract refresh for `{feature}` requires a separate human-confirmed Commit 1 "
+        f"(behaviors.yaml and tests/frozen/manifest.json are Tier-1 read-only during Commit 2). "
+        f"Run `bp freeze --root {root} --feature {feature}` after updating behaviors.yaml."
+    )
+    _emit({"feature": feature, "owner": cfg.owner, "message": msg}, as_json=args.json, text=msg)
     return 0
 
 
@@ -214,14 +258,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
-    p_approve = sub.add_parser("approve", help="answer open questions or accept CHG")
+    p_approve = sub.add_parser("approve", help="answer open questions, accept CHG, or approve Tier-2 test edits")
     p_approve.add_argument("run_id")
     p_approve.add_argument("--repo", default=".")
     p_approve.add_argument("--config")
     p_approve.add_argument("--answer", action="append", default=[], metavar="ID=VALUE")
     p_approve.add_argument("--accept-chg", action="store_true")
+    p_approve.add_argument("--approve-test-edit", action="append", default=[], metavar="PATH")
+    p_approve.add_argument("--reason", default="", help="audit reason for --approve-test-edit")
     p_approve.add_argument("--json", action="store_true")
     p_approve.set_defaults(func=cmd_approve)
+
+    p_ref = sub.add_parser("refresh-contract", help="explicitly promote new tests to contract oracle in a separate commit")
+    p_ref.add_argument("--repo", default=".")
+    p_ref.add_argument("--config")
+    p_ref.add_argument("--feature", required=True)
+    p_ref.add_argument("--json", action="store_true")
+    p_ref.set_defaults(func=cmd_refresh_contract)
 
     p_resume = sub.add_parser("resume", help="resume a paused, approved, or escalated run")
     p_resume.add_argument("run_id")

@@ -141,6 +141,25 @@ def _extract_fr_ids(text: str) -> list[str]:
     return seen
 
 
+def detect_affected_gradle_modules(repo_root: str | Path, changed_files: Sequence[str]) -> list[str]:
+    """Map changed relative file paths to affected Gradle module test tasks (e.g. `:order:test`)."""
+    repo = Path(repo_root).resolve()
+    tasks: set[str] = set()
+    for rel in changed_files:
+        parts = Path(str(rel).replace("\\", "/")).parts
+        matched_mod: str | None = None
+        for depth in range(len(parts) - 1, 0, -1):
+            candidate = repo.joinpath(*parts[:depth])
+            if (candidate / "build.gradle").is_file() or (candidate / "build.gradle.kts").is_file():
+                matched_mod = ":".join(parts[:depth])
+                break
+        if matched_mod:
+            tasks.add(f":{matched_mod}:test")
+        else:
+            tasks.add(":test")
+    return sorted(tasks)
+
+
 def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
     """Return `(has_trace_behaviors, needs_test_adapter)` for `specs/<feature_id>`."""
     fdir = wt / "specs" / feature_id
@@ -154,7 +173,13 @@ def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
             for beh in (pack.get("behaviors") or []) if isinstance(pack, dict) else []:
                 if not isinstance(beh, dict):
                     continue
-                if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter":
+                ev = beh.get("evidence")
+                if isinstance(ev, dict):
+                    if str(ev.get("kind") or "").strip().lower() == "test":
+                        has_adapter_beh = True
+                    else:
+                        has_trace = True
+                elif str(beh.get("verifier") or "trace").strip().lower() == "test-adapter":
                     has_adapter_beh = True
                 else:
                     has_trace = True
