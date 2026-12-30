@@ -9,24 +9,81 @@ reports generated during that run, and verifying every mapped
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import shlex
+import shutil
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from bpack.discovery import detect_gradle_build_dir_name
 from bpack.services import ExternalServicesContext
 
+CONTRACT_RED_ALLOWED_EXCEPTIONS: frozenset[str] = frozenset({
+    "AssertionError",
+    "AssertionFailedError",
+    "ComparisonFailure",
+    "UnsupportedOperationException",
+})
+
+_COMPILE_ERROR_PATTERNS = (
+    re.compile(r"Task\s+:[^\n]*compile[A-Za-z]*\s+FAILED", re.IGNORECASE),
+    re.compile(r"Compilation failure", re.IGNORECASE),
+    re.compile(r"cannot find symbol", re.IGNORECASE),
+    re.compile(r"\[ERROR\]\s+.*\.java:\[\d+,\d+\]"),
+    re.compile(r"\.java:\d+:\s+error:"),
+    re.compile(r"error TS\d+:"),
+)
+
+
+def behavior_evidence_kind(behavior: dict[str, Any]) -> str:
+    """Return 'test' or 'trace' for a behavior dict."""
+    if not isinstance(behavior, dict):
+        return "trace"
+    ev = behavior.get("evidence")
+    if isinstance(ev, dict):
+        kind = str(ev.get("kind") or "").strip().lower()
+        if kind in {"test", "trace"}:
+            return kind
+    verifier = str(behavior.get("verifier") or "").strip().lower()
+    if verifier == "test-adapter":
+        return "test"
+    return "trace"
+
+
+def behavior_test_selectors(behavior: dict[str, Any]) -> list[str]:
+    """Return declared test class/method selectors for a behavior."""
+    if not isinstance(behavior, dict):
+        return []
+    ev = behavior.get("evidence")
+    raw = ev.get("tests") if isinstance(ev, dict) and "tests" in ev else behavior.get("tests")
+    if not isinstance(raw, list):
+        return []
+    return [str(s).strip() for s in raw if isinstance(s, str) and str(s).strip()]
+
+
+def behavior_test_tag(behavior: dict[str, Any]) -> str | None:
+    if not isinstance(behavior, dict):
+        return None
+    ev = behavior.get("evidence")
+    if isinstance(ev, dict) and ev.get("tag"):
+        return str(ev["tag"]).strip()
+    if behavior.get("tag"):
+        return str(behavior["tag"]).strip()
+    return None
+
 
 def behavior_verifier(behavior: dict[str, Any]) -> str:
-    return str(behavior.get("verifier") or "trace").strip().lower()
+    return "test-adapter" if behavior_evidence_kind(behavior) == "test" else "trace"
 
 
 def is_test_adapter_behavior(behavior: dict[str, Any]) -> bool:
-    return isinstance(behavior, dict) and behavior_verifier(behavior) == "test-adapter"
+    return isinstance(behavior, dict) and behavior_evidence_kind(behavior) == "test"
 
 
 def mapped_test_behaviors(pack: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -69,6 +126,78 @@ def parse_test_selector(selector: str) -> tuple[str, str] | None:
 
 
 @dataclass(frozen=True)
+class NormalizedCaseResult:
+    """Language-agnostic normalized test case result for Gate decoupling."""
+
+    case_id: str              # e.g. "com.acme.OrderServiceTest#createOrderSuccess"
+    status: str               # "passed" | "failed" | "error" | "skipped"
+    exception_type: str = ""  # e.g. "java.lang.UnsupportedOperationException"
+    detail: str = ""
+
+    def short_exception_type(self) -> str:
+        raw = self.exception_type.strip()
+        if not raw:
+            return ""
+        return raw.rsplit(".", 1)[-1].rsplit("$", 1)[-1]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "status": self.status,
+            "exception_type": self.exception_type,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class SuiteExecutionReport:
+    """Language-agnostic normalized test suite execution report."""
+
+    adapter: str
+    command: tuple[str, ...]
+    exit_code: int
+    compile_ok: bool
+    report_fresh: bool
+    retry_count: int
+    executed_cases: tuple[str, ...]
+    cases: tuple[NormalizedCaseResult, ...]
+    passed: int
+    failed: int
+    errors: int
+    skipped: int
+    detail: str = ""
+    output_tail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "adapter": self.adapter,
+            "command": list(self.command),
+            "exit_code": self.exit_code,
+            "compile_ok": self.compile_ok,
+            "report_fresh": self.report_fresh,
+            "retry_count": self.retry_count,
+            "executed_cases": list(self.executed_cases),
+            "cases": [c.to_dict() for c in self.cases],
+            "passed": self.passed,
+            "failed": self.failed,
+            "errors": self.errors,
+            "skipped": self.skipped,
+            "detail": self.detail,
+            "output_tail": self.output_tail,
+        }
+
+
+@runtime_checkable
+class TestRunnerAdapter(Protocol):
+    """Protocol implemented by language-specific test runner adapters."""
+
+    adapter_name: str
+
+    def run(self, contract: Any, workspace_root: str | Path, *, retry_count: int = 0) -> SuiteExecutionReport:
+        ...
+
+
+@dataclass(frozen=True)
 class TestCaseResult:
     classname: str
     name: str
@@ -76,6 +205,18 @@ class TestCaseResult:
     detail: str = ""
     exception_type: str = ""
     behaviors: tuple[str, ...] = ()
+
+    @property
+    def case_id(self) -> str:
+        return f"{self.classname}#{self.name}" if self.classname else self.name
+
+    def to_normalized(self) -> NormalizedCaseResult:
+        return NormalizedCaseResult(
+            case_id=self.case_id,
+            status=self.status,
+            exception_type=self.exception_type,
+            detail=self.detail,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,6 +246,29 @@ class TestAdapterReport:
     missing_mapped_tests: tuple[str, ...] = ()
     output_tail: str = ""
     detail: str = ""
+    compile_ok: bool = True
+    report_fresh: bool = True
+    retry_count: int = 0
+
+    def to_suite_report(self) -> SuiteExecutionReport:
+        norm_cases = tuple(c.to_normalized() for c in self.cases)
+        executed = tuple(dict.fromkeys(c.case_id for c in norm_cases))
+        return SuiteExecutionReport(
+            adapter=self.adapter,
+            command=self.command,
+            exit_code=self.exit_code,
+            compile_ok=self.compile_ok,
+            report_fresh=self.report_fresh,
+            retry_count=self.retry_count,
+            executed_cases=executed,
+            cases=norm_cases,
+            passed=self.passed,
+            failed=self.failed,
+            errors=self.errors,
+            skipped=self.skipped,
+            detail=self.detail,
+            output_tail=self.output_tail,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +276,9 @@ class TestAdapterReport:
             "adapter": self.adapter,
             "command": list(self.command),
             "exit_code": self.exit_code,
+            "compile_ok": self.compile_ok,
+            "report_fresh": self.report_fresh,
+            "retry_count": self.retry_count,
             "summary": {
                 "total": self.total,
                 "passed": self.passed,
@@ -156,7 +323,19 @@ def _snapshot_xml_files(report_dirs: list[Path]) -> dict[Path, tuple[int, str]]:
 def _selector_matches_testcase(selector: str, tc: TestCaseResult) -> bool:
     parsed = parse_test_selector(selector)
     if parsed is None:
-        return False
+        # Class-level selector (e.g. "com.acme.OrderServiceTest" or "OrderServiceTest")
+        sel = selector.strip().replace("/", ".").removesuffix(".java").removesuffix(".py").removesuffix(".ts")
+        if not sel or any(c.isspace() for c in sel):
+            return False
+        simple_cls = sel.rsplit(".", 1)[-1]
+        tc_cls = tc.classname
+        return (
+            tc_cls == sel
+            or tc_cls == simple_cls
+            or tc_cls.endswith("." + simple_cls)
+            or tc_cls.endswith("$" + simple_cls)
+            or tc_cls.endswith("." + sel)
+        )
     container, method = parsed
     simple_cls = container.replace("/", ".").removesuffix(".py").rsplit(".", 1)[-1]
     tc_cls = tc.classname
@@ -175,6 +354,59 @@ def _selector_matches_testcase(selector: str, tc: TestCaseResult) -> bool:
         or tc_name.startswith(method + "(")
         or tc_name.startswith(method + "[")
     )
+
+
+def clean_report_dirs(root: str | Path) -> list[Path]:
+    """Recursively remove standard JUnit report directories under `root`."""
+    base = Path(root).resolve()
+    removed: list[Path] = []
+    if not base.is_dir():
+        return removed
+    skip_dirs = {".git", ".gradle", "node_modules", ".factory"}
+    for dirpath, dirnames, _ in os.walk(base, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        cur = Path(dirpath)
+        rel_parts = cur.relative_to(base).parts
+        if len(rel_parts) >= 2 and (
+            (rel_parts[-2] == "build" and rel_parts[-1] == "test-results")
+            or (rel_parts[-2] == "target" and rel_parts[-1] in ("surefire-reports", "failsafe-reports"))
+        ):
+            shutil.rmtree(cur, ignore_errors=True)
+            removed.append(cur)
+            dirnames[:] = []
+    return removed
+
+
+def detect_compile_ok(output_text: str, exit_code: int, total_cases: int) -> bool:
+    """Heuristically distinguish compilation failure from test execution failure."""
+    if total_cases > 0:
+        return True
+    if exit_code == 0:
+        return True
+    for pat in _COMPILE_ERROR_PATTERNS:
+        if pat.search(output_text):
+            return False
+    return True
+
+
+def _check_xml_files_fresh(report_paths: Sequence[Path], start_ns: int) -> bool:
+    """Return True if at least one XML report exists and none predate `start_ns`."""
+    found = False
+    for rp in report_paths:
+        files: list[Path] = []
+        if rp.is_file() and rp.suffix.lower() == ".xml":
+            files = [rp]
+        elif rp.is_dir():
+            files = [f for f in rp.rglob("*.xml") if f.is_file()]
+        for f in files:
+            found = True
+            try:
+                # Allow 1ms filesystem timestamp granularity tolerance
+                if f.stat().st_mtime_ns + 1_000_000 < start_ns:
+                    return False
+            except OSError:
+                return False
+    return found
 
 
 def discover_junit_report_paths(
@@ -360,6 +592,9 @@ def _normalize_test_command(raw_cmd: Any) -> list[str]:
 def run_test_adapter(
     contract,
     workspace_root: str | Path,
+    *,
+    clean_reports: bool = True,
+    retry_count: int = 0,
 ) -> TestAdapterReport:
     """Execute the `runner.yaml` integration-test adapter and verify mapped selectors."""
     from bpack.runner import apply_gradle_settings, build_env
@@ -375,9 +610,11 @@ def run_test_adapter(
             adapter=adapter,
             command=(),
             exit_code=2,
+            compile_ok=False,
+            report_fresh=False,
+            retry_count=retry_count,
             detail="runner.yaml missing non-empty `test_command`",
         )
-    cmd = apply_gradle_settings(cmd, runner)
 
     raw_cwd = runner.get("test_cwd") or contract.run_root
     test_cwd = Path(raw_cwd).expanduser()
@@ -390,6 +627,9 @@ def run_test_adapter(
             adapter=adapter,
             command=tuple(cmd),
             exit_code=2,
+            compile_ok=False,
+            report_fresh=False,
+            retry_count=retry_count,
             detail=f"test_cwd {raw_cwd!r} escapes workspace {ws}",
         )
     if not test_cwd.is_dir():
@@ -398,13 +638,27 @@ def run_test_adapter(
             adapter=adapter,
             command=tuple(cmd),
             exit_code=2,
+            compile_ok=False,
+            report_fresh=False,
+            retry_count=retry_count,
             detail=f"test_cwd does not exist: {test_cwd}",
         )
 
+    cmd = apply_gradle_settings(
+        cmd,
+        runner,
+        root=test_cwd,
+        force_no_build_cache=True,
+        force_rerun_test_tasks=True,
+    )
+
     run_root = contract.resolve_run_root(ws)
     report_path_raw = runner.get("report_path")
+    if clean_reports:
+        clean_report_dirs(ws)
     pre_report_paths = discover_junit_report_paths(test_cwd, run_root, ws, report_path_raw)
     before_xml = _snapshot_xml_files(pre_report_paths)
+    start_ns = time.time_ns()
 
     timeout = float(runner.get("test_timeout") or 300.0)
     extra_env = {str(k): str(v) for k, v in (runner.get("env") or {}).items()} if isinstance(runner.get("env"), dict) else {}
@@ -431,6 +685,9 @@ def run_test_adapter(
             adapter=adapter,
             command=tuple(cmd),
             exit_code=124,
+            compile_ok=True,
+            report_fresh=False,
+            retry_count=retry_count,
             detail=f"test_command timed out after {timeout:g}s",
         )
     except (OSError, ValueError) as exc:
@@ -439,6 +696,9 @@ def run_test_adapter(
             adapter=adapter,
             command=tuple(cmd),
             exit_code=2,
+            compile_ok=False,
+            report_fresh=False,
+            retry_count=retry_count,
             detail=f"failed to run test_command: {exc}",
         )
 
@@ -454,11 +714,12 @@ def run_test_adapter(
     adapter_behs = mapped_test_behaviors(contract.pack)
     for beh in adapter_behs:
         bid = str(beh.get("id") or "")
-        for sel in beh.get("tests") or []:
-            if bid and isinstance(sel, str):
+        for sel in behavior_test_selectors(beh):
+            if bid:
                 combined_beh_map.setdefault(sel, []).append(bid)
 
     cases: list[TestCaseResult] = []
+    report_fresh = False
     if adapter == "junit-xml" or report_path_raw or adapter_behs:
         post_report_paths = discover_junit_report_paths(test_cwd, run_root, ws, report_path_raw)
         cases = parse_junit_xml_report_paths(
@@ -466,18 +727,22 @@ def run_test_adapter(
             test_behaviors=combined_beh_map,
             only_fresh_against=before_xml,
         )
+        report_fresh = _check_xml_files_fresh(post_report_paths, start_ns) and bool(cases)
+    else:
+        report_fresh = True
 
     total = len(cases)
     passed = sum(1 for c in cases if c.status == "passed")
     failed = sum(1 for c in cases if c.status == "failed")
     errored = sum(1 for c in cases if c.status == "error")
     skipped = sum(1 for c in cases if c.status == "skipped")
+    compile_ok = detect_compile_ok(raw_out, proc.returncode, total)
 
     verified_behs: list[str] = []
     missing_mapped: list[str] = []
     for beh in adapter_behs:
         bid = str(beh.get("id") or "")
-        selectors = [str(s) for s in (beh.get("tests") or []) if isinstance(s, str)]
+        selectors = behavior_test_selectors(beh)
         beh_ok = bool(selectors)
         for sel in selectors:
             matching_cases = [tc for tc in cases if _selector_matches_testcase(sel, tc)]
@@ -496,22 +761,28 @@ def run_test_adapter(
     if adapter == "junit-xml" or adapter_behs:
         ok = (
             proc.returncode == 0
+            and compile_ok
+            and report_fresh
             and total > 0
             and failed == 0
             and errored == 0
             and not mapping_errors
         )
-        if mapping_errors:
+        if not compile_ok:
+            detail = f"compilation failed (exit {proc.returncode})"
+        elif mapping_errors:
             detail = f"{len(mapping_errors)} mapped-test verification error(s): {mapping_errors[0]}"
         elif proc.returncode != 0:
             detail = f"test_command exited {proc.returncode}"
         elif total == 0:
             detail = "no JUnit XML test cases found in fresh reports (fail-closed)"
+        elif not report_fresh:
+            detail = "JUnit XML reports are stale (fail-closed)"
         else:
             beh_note = f", {len(verified_behs)} mapped behavior(s) verified" if adapter_behs else ""
             detail = f"{passed}/{total} passed, {failed} failed, {errored} error(s), {skipped} skipped{beh_note}"
     else:
-        ok = proc.returncode == 0 and not mapping_errors
+        ok = proc.returncode == 0 and compile_ok and not mapping_errors
         detail = f"exit {proc.returncode}" + (f" ({passed}/{total} passed)" if total else "")
 
     return TestAdapterReport(
@@ -530,4 +801,20 @@ def run_test_adapter(
         missing_mapped_tests=mapping_errors,
         output_tail=output_tail,
         detail=detail,
+        compile_ok=compile_ok,
+        report_fresh=report_fresh,
+        retry_count=retry_count,
     )
+
+
+class JUnitGradleAdapter:
+    """Default `TestRunnerAdapter` implementation for Gradle/Maven JUnit XML suites."""
+
+    adapter_name = "junit-gradle"
+
+    def __init__(self, adapter_name: str = "junit-gradle") -> None:
+        self.adapter_name = adapter_name
+
+    def run(self, contract: Any, workspace_root: str | Path, *, retry_count: int = 0) -> SuiteExecutionReport:
+        rep = run_test_adapter(contract, workspace_root, clean_reports=True, retry_count=retry_count)
+        return rep.to_suite_report()

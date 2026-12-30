@@ -428,7 +428,12 @@ def load_corpus(
         if bid in behaviors:
             errors.append(f"pack: duplicate behavior id {bid!r}")
         behaviors[bid] = beh
-        is_adapter = str(beh.get("verifier") or "trace").strip().lower() == "test-adapter"
+        ev = beh.get("evidence")
+        is_adapter = (
+            str(ev.get("kind") or "").strip().lower() == "test"
+            if isinstance(ev, dict)
+            else str(beh.get("verifier") or "trace").strip().lower() == "test-adapter"
+        )
         if is_adapter:
             has_adapter_behavior = True
             for o in beh.get("outcomes") or []:
@@ -436,7 +441,12 @@ def load_corpus(
                     adapter_covered_outcomes.add(o.strip())
         else:
             has_trace_behavior = True
-            if not beh.get("examples"):
+            has_examples = (
+                bool(ev.get("examples"))
+                if isinstance(ev, dict)
+                else bool(beh.get("examples"))
+            )
+            if not has_examples:
                 errors.append(f"pack: behavior {bid!r} has no examples")
 
     outcomes = _declared_outcomes(boundary)

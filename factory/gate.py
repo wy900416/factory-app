@@ -65,6 +65,10 @@ class GateCheckItem:
         }
 
 
+ISOLATION_LOCAL_LABEL = "UNISOLATED (dev-only, non-mergeable)"
+ISOLATION_CI_LABEL = "ISOLATED"
+
+
 @dataclass(frozen=True)
 class GateReport:
     root: str
@@ -72,6 +76,10 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheckItem, ...] = field(default_factory=tuple)
+    mode: str = "merge"
+    retry_count: int = 0
+    isolation: str = ISOLATION_LOCAL_LABEL
+    partitions: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -95,6 +103,9 @@ class GateReport:
             "root": self.root,
             "base": self.base,
             "head": self.head,
+            "mode": self.mode,
+            "retry_count": self.retry_count,
+            "isolation": self.isolation,
             "ok": self.ok,
             "tests_passed": self.tests_passed,
             "exit_code": self.exit_code,
@@ -104,6 +115,7 @@ class GateReport:
                 "passed": passed,
                 "failed": len(self.checks) - passed,
             },
+            "partitions": self.partitions,
             "checks": [check.to_dict() for check in self.checks],
         }
 
@@ -191,6 +203,7 @@ class GateRunner:
         gradle_no_daemon: bool = False,
         runner_max_workers: int | None = None,
         audit_cache_dir: str | Path | None = None,
+        sandbox_runner: Sequence[str] = (),
     ) -> None:
         self.bp_home = (
             Path(bp_home).expanduser().resolve()
@@ -204,6 +217,7 @@ class GateRunner:
         self.gradle_no_daemon = gradle_no_daemon
         self.runner_max_workers = runner_max_workers
         self.audit_cache_dir = Path(audit_cache_dir).expanduser().resolve() if audit_cache_dir is not None else None
+        self.sandbox_runner = tuple(str(x) for x in sandbox_runner if str(x).strip())
 
     def _trusted_env(self) -> dict[str, str]:
         env: dict[str, str] = {}
@@ -454,9 +468,19 @@ class GateRunner:
         allow_inline_chg: bool = False,
         features: Sequence[str] = (),
         checkout_head: bool = False,
+        mode: str = "merge",
+        retry_count: int = 0,
+        isolated: bool | None = None,
         timeout_s: int = 600,
     ) -> GateReport:
-        argv = ["gate", "--root", str(Path(root).resolve()), "--format", "json"]
+        use_isolated = bool(self.sandbox_runner) if isolated is None else bool(isolated)
+        argv = [
+            "gate",
+            "--root", str(Path(root).resolve()),
+            "--mode", mode,
+            "--retry-count", str(int(retry_count)),
+            "--format", "json",
+        ]
         if base:
             argv += ["--base", base]
         if head:
@@ -470,7 +494,30 @@ class GateRunner:
             argv.append("--checkout-head")
         elif head is None:
             argv.append("--no-checkout-head")
-        proc = self._run_bp(argv, timeout_s=timeout_s)
+        if use_isolated:
+            argv.append("--isolated")
+
+        if self.sandbox_runner:
+            cmd = [*self.sandbox_runner, *argv]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(Path(root).resolve()),
+                    env=self._trusted_env(),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise GateExecutionError(f"sandbox_runner timed out after {timeout_s}s") from exc
+            except OSError as exc:
+                raise GateExecutionError(f"failed to invoke sandbox_runner: {exc}") from exc
+        else:
+            proc = self._run_bp(argv, timeout_s=timeout_s)
+
         if proc.returncode not in (0, 1):
             raise GateExecutionError(f"bp gate failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         data = self._parse_json(proc, "bp gate")
@@ -489,4 +536,8 @@ class GateRunner:
             head=data.get("head"),
             features=tuple(str(f) for f in (data.get("features") or ())),
             checks=checks,
+            mode=str(data.get("mode") or mode),
+            retry_count=int(data.get("retry_count") or retry_count),
+            isolation=str(data.get("isolation") or (ISOLATION_CI_LABEL if use_isolated else ISOLATION_LOCAL_LABEL)),
+            partitions=dict(data.get("partitions") or {}),
         )

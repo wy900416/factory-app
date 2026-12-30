@@ -90,6 +90,11 @@ class BudgetsConfig:
 @dataclass(frozen=True)
 class PolicyConfig:
     protected_extra: tuple[str, ...] = ()
+    tier1_extra: tuple[str, ...] = ()
+    tier2_paths: tuple[str, ...] = ("src/test", "test", "tests")
+    skeleton_max_lines: int = 200
+    skeleton_max_files: int = 10
+    sandbox_runner: tuple[str, ...] = ()
     env_allowlist: tuple[str, ...] = ()
     verify_discriminating: bool = True
     gradle_max_workers: int | None = None
@@ -99,6 +104,11 @@ class PolicyConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "protected_extra": list(self.protected_extra),
+            "tier1_extra": list(self.tier1_extra),
+            "tier2_paths": list(self.tier2_paths),
+            "skeleton_max_lines": self.skeleton_max_lines,
+            "skeleton_max_files": self.skeleton_max_files,
+            "sandbox_runner": list(self.sandbox_runner),
             "env_allowlist": list(self.env_allowlist),
             "verify_discriminating": self.verify_discriminating,
             "gradle_max_workers": self.gradle_max_workers,
@@ -199,6 +209,31 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     if not isinstance(extra_raw, list):
         raise ConfigError("policy.protected_extra: must be a list of relative paths")
     protected_extra = tuple(_validate_rel_path(item, field_name="policy.protected_extra") for item in extra_raw)
+    t1_extra_raw = raw.get("tier1_extra") or []
+    if not isinstance(t1_extra_raw, list):
+        raise ConfigError("policy.tier1_extra: must be a list of relative paths or globs")
+    tier1_extra = tuple(str(item).strip() for item in t1_extra_raw if isinstance(item, str) and str(item).strip())
+    t2_raw = raw.get("tier2_paths")
+    if t2_raw is None:
+        tier2_paths: tuple[str, ...] = ("src/test", "test", "tests")
+    elif isinstance(t2_raw, list) and all(isinstance(i, str) and i.strip() for i in t2_raw):
+        tier2_paths = tuple(i.strip() for i in t2_raw)
+    else:
+        raise ConfigError("policy.tier2_paths: must be a list of relative paths")
+    skeleton_max_lines = raw.get("skeleton_max_lines", 200)
+    if isinstance(skeleton_max_lines, bool) or not isinstance(skeleton_max_lines, int) or skeleton_max_lines < 1:
+        raise ConfigError("policy.skeleton_max_lines: expected integer >= 1")
+    skeleton_max_files = raw.get("skeleton_max_files", 10)
+    if isinstance(skeleton_max_files, bool) or not isinstance(skeleton_max_files, int) or skeleton_max_files < 1:
+        raise ConfigError("policy.skeleton_max_files: expected integer >= 1")
+    sandbox_raw = raw.get("sandbox_runner") or []
+    if isinstance(sandbox_raw, str):
+        import shlex
+        sandbox_runner = tuple(shlex.split(sandbox_raw))
+    elif isinstance(sandbox_raw, list) and all(isinstance(i, str) and i.strip() for i in sandbox_raw):
+        sandbox_runner = tuple(i.strip() for i in sandbox_raw)
+    else:
+        raise ConfigError("policy.sandbox_runner: must be a command string or list of strings")
     env_raw = raw.get("env_allowlist") or []
     if not isinstance(env_raw, list) or not all(isinstance(i, str) and i.strip() for i in env_raw):
         raise ConfigError("policy.env_allowlist: must be a list of variable names")
@@ -222,6 +257,11 @@ def _parse_policy(raw: Any) -> PolicyConfig:
             )
     return PolicyConfig(
         protected_extra=protected_extra,
+        tier1_extra=tier1_extra,
+        tier2_paths=tier2_paths,
+        skeleton_max_lines=skeleton_max_lines,
+        skeleton_max_files=skeleton_max_files,
+        sandbox_runner=sandbox_runner,
         env_allowlist=tuple(item.strip() for item in env_raw),
         verify_discriminating=verify_disc,
         gradle_max_workers=gradle_max_workers,

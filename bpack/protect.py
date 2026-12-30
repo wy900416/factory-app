@@ -16,11 +16,13 @@ Enforces four core invariants between `base` and `head`:
 
 from __future__ import annotations
 
+import fnmatch
 import io
 import json
 import subprocess
 import tarfile
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -30,6 +32,305 @@ import yaml
 from bpack.classify import Change, ChangeError, change_from_dict
 from bpack.frozen import SuiteError, audit_suite_change
 from bpack.validate import safe_load_yaml
+
+# Tier-1: strictly read-only relative to contract_commit (forbids A/M/D/R and untracked).
+DEFAULT_TIER1_PATTERNS: tuple[str, ...] = (
+    # Contract & frozen areas
+    "specs/**",
+    "changes/**",
+    "tests/frozen/**",
+    "corpus/**",
+    "factory.yaml",
+    "AGENTS.md",
+    ".github/**",
+    # Build, lockfiles, and compiler/test-runner configs
+    "build.gradle*",
+    "**/build.gradle*",
+    "settings.gradle*",
+    "**/settings.gradle*",
+    "gradle.properties",
+    "**/gradle.properties",
+    "*init.gradle*",
+    "**/*init.gradle*",
+    "gradle.lockfile",
+    "**/gradle.lockfile",
+    "gradle/**",
+    "**/gradle/**",
+    "gradlew*",
+    "**/gradlew*",
+    "pom.xml",
+    "**/pom.xml",
+    ".mvn/**",
+    "**/.mvn/**",
+    "mvnw*",
+    "**/mvnw*",
+    "package.json",
+    "**/package.json",
+    "package-lock.json",
+    "**/package-lock.json",
+    "pnpm-lock.yaml",
+    "**/pnpm-lock.yaml",
+    "yarn.lock",
+    "**/yarn.lock",
+    "tsconfig*.json",
+    "**/tsconfig*.json",
+    "jest.config.*",
+    "**/jest.config.*",
+    "vitest.config.*",
+    "**/vitest.config.*",
+    # Global autoloaded test configuration files
+    "src/test/resources/junit-platform.properties",
+    "**/src/test/resources/junit-platform.properties",
+    "src/test/resources/application*.yml",
+    "**/src/test/resources/application*.yml",
+    "src/test/resources/application*.yaml",
+    "**/src/test/resources/application*.yaml",
+    "src/test/resources/application*.properties",
+    "**/src/test/resources/application*.properties",
+    "src/test/resources/META-INF/**",
+    "**/src/test/resources/META-INF/**",
+)
+
+# Tier-2: existing files read-only (forbids M/D/C/R), new files allowed (A).
+DEFAULT_TIER2_PATTERNS: tuple[str, ...] = (
+    "src/test/**",
+    "**/src/test/**",
+    "test/**",
+    "tests/**",
+)
+
+
+def _match_glob(rel_path: str, pattern: str) -> bool:
+    p = rel_path.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/").lstrip("./")
+    if pat.endswith("/**"):
+        prefix = pat[:-3]
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    if fnmatch.fnmatch(p, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatch(p, pat[3:]):
+        return True
+    return False
+
+
+def is_tier1_path(
+    rel_path: str,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] = (),
+) -> bool:
+    p = rel_path.replace("\\", "/").lstrip("./")
+    if p in {m.replace("\\", "/").lstrip("./") for m in manifest_tier1_files}:
+        return True
+    for pat in (*DEFAULT_TIER1_PATTERNS, *tier1_extra):
+        if _match_glob(p, pat):
+            return True
+    return False
+
+
+def is_tier2_path(
+    rel_path: str,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] = (),
+    tier2_patterns: Sequence[str] = DEFAULT_TIER2_PATTERNS,
+) -> bool:
+    p = rel_path.replace("\\", "/").lstrip("./")
+    if is_tier1_path(p, tier1_extra=tier1_extra, manifest_tier1_files=manifest_tier1_files):
+        return False
+    return any(_match_glob(p, pat) for pat in tier2_patterns)
+
+
+def load_manifest_tier1_files(root: Path, ref: str | None = None) -> list[str]:
+    if ref:
+        raw = _file_at_ref(root, ref, "tests/frozen/manifest.json")
+        if raw is None:
+            return []
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return []
+    else:
+        mf = root / "tests" / "frozen" / "manifest.json"
+        if not mf.is_file():
+            return []
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+    if not isinstance(data, dict) or data.get("schema_version") != 2:
+        return []
+    digests = data.get("tier1_digests")
+    if not isinstance(digests, dict):
+        return []
+    return sorted(str(k).replace("\\", "/") for k in digests)
+
+
+def load_approved_test_edits(root: Path, ref: str | None = None) -> list[dict]:
+    """Load `approved_test_edits` entries from `changes/CHG-*.yaml` on `ref` or working tree."""
+    entries: list[dict] = []
+    if ref:
+        paths = [p for p in _paths_at_ref(root, ref, "changes") if p.endswith((".yaml", ".yml"))]
+        for path in paths:
+            raw = _file_at_ref(root, ref, path)
+            if raw is None:
+                continue
+            try:
+                data = safe_load_yaml(raw.decode("utf-8"))
+            except (UnicodeDecodeError, yaml.YAMLError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for item in data.get("approved_test_edits") or []:
+                if isinstance(item, dict) and item.get("path"):
+                    entries.append({
+                        **item,
+                        "path": str(item["path"]).replace("\\", "/").lstrip("./"),
+                        "source_chg": path,
+                    })
+    else:
+        changes_dir = root / "changes"
+        if changes_dir.is_dir():
+            for f in sorted(changes_dir.glob("CHG-*.y*ml")):
+                try:
+                    data = safe_load_yaml(f.read_text(encoding="utf-8"))
+                except (OSError, yaml.YAMLError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                rel_chg = f.relative_to(root).as_posix()
+                for item in data.get("approved_test_edits") or []:
+                    if isinstance(item, dict) and item.get("path"):
+                        entries.append({
+                            **item,
+                            "path": str(item["path"]).replace("\\", "/").lstrip("./"),
+                            "source_chg": rel_chg,
+                        })
+    return entries
+
+
+def _untracked_paths(root: Path) -> list[str]:
+    proc = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if proc.returncode != 0:
+        return []
+    return [item.decode("utf-8", "replace") for item in proc.stdout.split(b"\0") if item]
+
+
+def check_tier1_paths(
+    root: str | Path,
+    base: str,
+    head: str | None = None,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] | None = None,
+    include_untracked: bool = True,
+) -> list[str]:
+    """Return sorted Tier-1 path violations (A/M/D/R and untracked)."""
+    repo = Path(root).resolve()
+    mf_files = (
+        list(manifest_tier1_files)
+        if manifest_tier1_files is not None
+        else load_manifest_tier1_files(repo, base)
+    )
+    if head is not None:
+        changed = _changed_paths(repo, base, head)
+        candidates = [p for _, p in changed]
+    else:
+        proc = _git(repo, "diff", "--name-only", "-z", base)
+        candidates = [item.decode("utf-8", "replace") for item in proc.stdout.split(b"\0") if item]
+        if include_untracked:
+            candidates.extend(_untracked_paths(repo))
+    violations = {
+        p for p in candidates
+        if not p.startswith(".factory/runs/")
+        and is_tier1_path(p, tier1_extra=tier1_extra, manifest_tier1_files=mf_files)
+    }
+    return sorted(violations)
+
+
+def check_tier2_paths(
+    root: str | Path,
+    base: str,
+    head: str | None = None,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] | None = None,
+    approved_test_edits: Sequence[str] = (),
+) -> list[str]:
+    """Return sorted unapproved Tier-2 existing-file modifications (M/D/C/R). New files (A) are allowed."""
+    repo = Path(root).resolve()
+    mf_files = (
+        list(manifest_tier1_files)
+        if manifest_tier1_files is not None
+        else load_manifest_tier1_files(repo, base)
+    )
+    approved_set = {p.replace("\\", "/").lstrip("./") for p in approved_test_edits}
+    diff_args = ["diff", "--name-only", "--diff-filter=MDCR", "-z", base]
+    if head is not None:
+        diff_args.append(head)
+    proc = _git(repo, *diff_args)
+    if proc.returncode != 0:
+        return []
+    candidates = [item.decode("utf-8", "replace") for item in proc.stdout.split(b"\0") if item]
+    violations = {
+        p for p in candidates
+        if not p.startswith(".factory/runs/")
+        and is_tier2_path(p, tier1_extra=tier1_extra, manifest_tier1_files=mf_files)
+        and p.replace("\\", "/").lstrip("./") not in approved_set
+    }
+    return sorted(violations)
+
+
+def build_change_partition_report(
+    root: str | Path,
+    base: str | None,
+    head: str | None = None,
+    *,
+    tier1_extra: Sequence[str] = (),
+) -> dict:
+    """Build the four-partition test & mapping change summary (docs/V2_PLAN.md §6.4)."""
+    repo = Path(root).resolve()
+    if not base:
+        return {
+            "tier1_violations": [],
+            "tier2_unapproved_modifications": [],
+            "approved_test_edits": [],
+            "added_test_files": [],
+        }
+    mf_files = load_manifest_tier1_files(repo, base)
+    approved_entries = load_approved_test_edits(repo, head or None)
+    approved_paths = [e["path"] for e in approved_entries]
+    t1 = check_tier1_paths(
+        repo, base, head,
+        tier1_extra=tier1_extra,
+        manifest_tier1_files=mf_files,
+        include_untracked=(head is None),
+    )
+    t2 = check_tier2_paths(
+        repo, base, head,
+        tier1_extra=tier1_extra,
+        manifest_tier1_files=mf_files,
+        approved_test_edits=approved_paths,
+    )
+    diff_args = ["diff", "--name-only", "--diff-filter=A", "-z", base]
+    if head is not None:
+        diff_args.append(head)
+    proc = _git(repo, *diff_args)
+    added_raw = [item.decode("utf-8", "replace") for item in proc.stdout.split(b"\0") if item]
+    if head is None:
+        added_raw.extend(_untracked_paths(repo))
+    added_tests = sorted({
+        p for p in added_raw
+        if not p.startswith(".factory/runs/")
+        and is_tier2_path(p, tier1_extra=tier1_extra, manifest_tier1_files=mf_files)
+    })
+    return {
+        "tier1_violations": t1,
+        "tier2_unapproved_modifications": t2,
+        "approved_test_edits": approved_entries,
+        "added_test_files": added_tests,
+    }
 
 
 @dataclass
@@ -41,6 +342,9 @@ class ProtectionReport:
     suites: list[dict] = field(default_factory=list)
     known_deviations: list[dict] = field(default_factory=list)
     accepted_change_sources: list[str] = field(default_factory=list)
+    tier1_violations: list[str] = field(default_factory=list)
+    tier2_violations: list[str] = field(default_factory=list)
+    partitions: dict = field(default_factory=dict)
 
     def ok(self) -> bool:
         return not self.errors
@@ -55,6 +359,9 @@ class ProtectionReport:
             "suites": self.suites,
             "known_deviations": self.known_deviations,
             "accepted_change_sources": self.accepted_change_sources,
+            "tier1_violations": self.tier1_violations,
+            "tier2_violations": self.tier2_violations,
+            "partitions": self.partitions,
         }
 
 
@@ -364,5 +671,14 @@ def report(
                 result.errors.append(
                     f"known deviation {kd_id} widens the oracle ({'; '.join(reasons)})"
                 )
+
+        partitions = build_change_partition_report(repo, base_sha, head_sha)
+        result.partitions = partitions
+        result.tier1_violations = list(partitions["tier1_violations"])
+        result.tier2_violations = list(partitions["tier2_unapproved_modifications"])
+        for path in result.tier1_violations:
+            result.errors.append(f"tier1 violation (strictly read-only): {path}")
+        for path in result.tier2_violations:
+            result.errors.append(f"tier2 violation (existing test modified without approved CHG): {path}")
 
     return result

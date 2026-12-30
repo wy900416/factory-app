@@ -410,6 +410,9 @@ def cmd_gate(args) -> int:
         allow_inline_chg=bool(args.allow_inline_chg),
         features=args.feature,
         checkout_head=args.checkout_head,
+        mode=args.mode,
+        retry_count=int(args.retry_count or 0),
+        isolated=bool(args.isolated),
     )
     rendered = (
         json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) + "\n"
@@ -579,6 +582,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--feature", action="append", default=[])
     p_gate.add_argument("--checkout-head", action="store_true", default=None)
     p_gate.add_argument("--no-checkout-head", action="store_false", dest="checkout_head")
+    p_gate.add_argument("--mode", choices=["merge", "contract-red"], default="merge")
+    p_gate.add_argument("--retry-count", type=int, default=0)
+    p_gate.add_argument("--isolated", action="store_true", help="mark run as executed inside an isolated CI Test Sandbox")
     p_gate.add_argument("--format", choices=["json", "markdown"], default="json")
     p_gate.add_argument("--out")
     p_gate.set_defaults(func=cmd_gate)

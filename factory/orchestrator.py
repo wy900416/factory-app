@@ -197,6 +197,7 @@ class Orchestrator:
             gradle_no_daemon=config.policy.gradle_no_daemon,
             runner_max_workers=config.policy.runner_max_workers,
             audit_cache_dir=self.store.state_base / "cache" / "audit",
+            sandbox_runner=config.policy.sandbox_runner,
         )
         self.ws = workspace or WorkspaceManager(
             self.repo_root,
@@ -572,6 +573,14 @@ class Orchestrator:
                 return self._land_and_continue(state, wt, keep_workspaces=keep_ws)
 
             if state.status == "escalated":
+                if state.last_failure_kind == "frozen_test_failed":
+                    raise WorkspaceError(
+                        f"run {run_id} failed on frozen test(s) (last_failure_kind='frozen_test_failed'); "
+                        "direct --retry on the same commit is forbidden. "
+                        "Remove confirmed flaky tests via an accepted CHG or produce a new candidate commit."
+                    )
+                if state.last_failure_kind == "infra_error":
+                    state.retry_count += 1
                 state.metadata["budget_extension"] = self._budget_ext(state) + extend_budget
                 state.status = "running"
                 if state.candidate_commit and state.escalation_reason == "deliver_failed":
@@ -580,7 +589,16 @@ class Orchestrator:
                     state.stage = "IMPLEMENT"
                 else:
                     state.stage = "CONTRACT"
-                self._log(state, "run_retried", {"resume_stage": state.stage, "extend_budget": extend_budget})
+                self._log(
+                    state,
+                    "run_retried",
+                    {
+                        "resume_stage": state.stage,
+                        "extend_budget": extend_budget,
+                        "retry_count": state.retry_count,
+                        "last_failure_kind": state.last_failure_kind,
+                    },
+                )
                 self.store.save_state(state)
 
             if state.stage == "CONTRACT":
@@ -1112,10 +1130,17 @@ class Orchestrator:
                     allow_inline_chg=True,
                     features=(state.feature_id,),
                     checkout_head=True,
+                    mode="merge",
+                    retry_count=state.retry_count,
                 )
                 self.store.write_gate_report(state.run_id, "gate-adopt.json", gate_rep.to_dict())
                 state.last_gate_summary = gate_rep.to_dict().get("summary")
                 if not gate_rep.ok or not gate_rep.checks:
+                    failed_test_check = any(
+                        not c.ok and c.name.startswith(("frozen:", "test-adapter:"))
+                        for c in gate_rep.checks
+                    )
+                    state.last_failure_kind = "frozen_test_failed" if failed_test_check else "gate_failed"
                     preserved_details = self._rollback_failed_contract_landing(state, wt, base_ref)
                     bundle = summarize_gate_report(gate_rep, max_bytes=self.config.budgets.feedback_max_bytes)
                     return self._escalate(
@@ -1251,8 +1276,11 @@ class Orchestrator:
                     allow_inline_chg=False,
                     features=(),
                     checkout_head=True,
+                    mode="merge",
+                    retry_count=state.retry_count,
                 )
             except Exception as exc:  # noqa: BLE001
+                state.last_failure_kind = "infra_error"
                 self._log(state, "verify_error", {"attempt": attempt, "error": str(exc)})
                 feedback = f"VERIFY gate execution error: {exc}"
                 state.metadata["coding_feedback"] = feedback
@@ -1264,6 +1292,11 @@ class Orchestrator:
             state.last_gate_summary = verify_report.to_dict().get("summary")
 
             if not verify_report.checks or not verify_report.ok:
+                failed_test_check = any(
+                    not c.ok and c.name.startswith(("frozen:", "test-adapter:"))
+                    for c in verify_report.checks
+                )
+                state.last_failure_kind = "frozen_test_failed" if failed_test_check else "gate_failed"
                 if not verify_report.checks:
                     return self._escalate(
                         state, "empty_gate_report",

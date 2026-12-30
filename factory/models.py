@@ -171,6 +171,8 @@ class RunState:
     last_gate_summary: dict[str, Any] | None = None
     last_failure_signature: str | None = None
     repeat_failure_count: int = 0
+    last_failure_kind: str | None = None  # "frozen_test_failed" | "gate_failed" | "infra_error"
+    retry_count: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def touch(self) -> None:
@@ -209,6 +211,8 @@ class RunState:
             "last_gate_summary": self.last_gate_summary,
             "last_failure_signature": self.last_failure_signature,
             "repeat_failure_count": self.repeat_failure_count,
+            "last_failure_kind": self.last_failure_kind,
+            "retry_count": self.retry_count,
             "metadata": self.metadata,
         })
 
@@ -246,5 +250,7 @@ class RunState:
             last_gate_summary=data.get("last_gate_summary"),
             last_failure_signature=data.get("last_failure_signature"),
             repeat_failure_count=int(data.get("repeat_failure_count") or 0),
+            last_failure_kind=data.get("last_failure_kind"),
+            retry_count=int(data.get("retry_count") or 0),
             metadata=dict(data.get("metadata") or {}),
         )

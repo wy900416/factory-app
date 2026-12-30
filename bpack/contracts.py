@@ -562,12 +562,21 @@ def trace_matrix(root: Path, feature_dir: Path) -> dict[str, Any]:
         if not isinstance(beh, dict) or not beh.get("id"):
             continue
         bid = str(beh["id"])
-        examples = [str(e) for e in (beh.get("examples") or []) if str(e) in corpus_ids]
-        mapped_tests = (
-            [str(t).strip() for t in (beh.get("tests") or []) if isinstance(t, str) and str(t).strip()]
-            if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter"
-            else []
-        )
+        ev = beh.get("evidence")
+        if isinstance(ev, dict):
+            examples = [str(e) for e in (ev.get("examples") or []) if str(e) in corpus_ids]
+            mapped_tests = (
+                [str(t).strip() for t in (ev.get("tests") or []) if isinstance(t, str) and str(t).strip()]
+                if str(ev.get("kind") or "").strip().lower() == "test"
+                else []
+            )
+        else:
+            examples = [str(e) for e in (beh.get("examples") or []) if str(e) in corpus_ids]
+            mapped_tests = (
+                [str(t).strip() for t in (beh.get("tests") or []) if isinstance(t, str) and str(t).strip()]
+                if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter"
+                else []
+            )
         reqs = beh.get("requirements") or []
         if isinstance(reqs, str):
             reqs = [reqs]

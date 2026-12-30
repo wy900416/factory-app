@@ -21,11 +21,20 @@ from bpack.contracts import (
     resolve_feature,
 )
 from bpack.corpus import CorpusError
-from bpack.frozen import SuiteError, load_suite, run_suite
-from bpack.protect import report as protection_report
+from bpack.frozen import SuiteError, load_frozen_manifest_v2, load_suite, run_suite
+from bpack.protect import build_change_partition_report, report as protection_report
 from bpack.runner import RunnerError, ensure_contract_built
-from bpack.test_adapter import mapped_test_behaviors, run_test_adapter, trace_verified_behaviors
+from bpack.test_adapter import (
+    CONTRACT_RED_ALLOWED_EXCEPTIONS,
+    mapped_test_behaviors,
+    run_test_adapter,
+    trace_verified_behaviors,
+)
 from bpack.validate import ValidationError, load_yaml, validate
+
+GATE_MODES = ("merge", "contract-red")
+ISOLATION_LOCAL_LABEL = "UNISOLATED (dev-only, non-mergeable)"
+ISOLATION_CI_LABEL = "ISOLATED"
 
 
 @dataclass(frozen=True)
@@ -51,6 +60,10 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheck, ...] = field(default_factory=tuple)
+    mode: str = "merge"
+    retry_count: int = 0
+    isolation: str = ISOLATION_LOCAL_LABEL
+    partitions: dict = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -74,6 +87,9 @@ class GateReport:
             "root": self.root,
             "base": self.base,
             "head": self.head,
+            "mode": self.mode,
+            "retry_count": self.retry_count,
+            "isolation": self.isolation,
             "ok": self.ok,
             "tests_passed": self.tests_passed,
             "exit_code": self.exit_code,
@@ -83,6 +99,7 @@ class GateReport:
                 "passed": passed,
                 "failed": len(self.checks) - passed,
             },
+            "partitions": self.partitions,
             "checks": [check.to_dict() for check in self.checks],
         }
 
@@ -91,6 +108,9 @@ class GateReport:
             "# Gate report",
             "",
             f"- root: `{self.root}`",
+            f"- mode: `{self.mode}`",
+            f"- isolation: {self.isolation}",
+            f"- retry_count: {self.retry_count}",
             f"- status: {'PASS' if self.ok else 'FAIL'}",
             f"- tests passed: {'YES' if self.tests_passed else 'NO'}",
             f"- features: {', '.join(self.features) or '-'}",
@@ -102,6 +122,23 @@ class GateReport:
             status = "PASS" if check.ok else "FAIL"
             detail = check.detail.replace("|", "\\|").replace("\n", " ")
             lines.append(f"| `{check.name}` | {status} | {detail} |")
+        if self.partitions:
+            lines.extend([
+                "",
+                "## Test & mapping change report",
+                "",
+                f"1. **Tier-1 violations**: {len(self.partitions.get('tier1_violations') or [])}",
+                f"2. **Tier-2 unapproved modifications**: {len(self.partitions.get('tier2_unapproved_modifications') or [])}",
+                f"3. **Escalation approved test edits**: {len(self.partitions.get('approved_test_edits') or [])}",
+                f"4. **Added test/fixture files (Tier-2 A)**: {len(self.partitions.get('added_test_files') or [])}",
+            ])
+            for path in self.partitions.get("added_test_files") or []:
+                lines.append(f"   - `{path}`")
+            for entry in self.partitions.get("approved_test_edits") or []:
+                lines.append(
+                    f"   - approved: `{entry.get('path')}` "
+                    f"(behavior: {entry.get('conflict_behavior', '-')}, chg: {entry.get('source_chg', '-')})"
+                )
         return "\n".join(lines) + "\n"
 
 
@@ -142,6 +179,42 @@ def _export_git_tree(repo_root: Path, rev: str, dest: Path) -> None:
                     target.chmod(0o755)
 
 
+def _evaluate_suite_report_merge(suite_rep, manifest: dict | None) -> tuple[bool, list[str]]:
+    """Evaluate a normalized `SuiteExecutionReport` under `mode: merge`."""
+    errors: list[str] = []
+    if not suite_rep.compile_ok:
+        errors.append("compilation failed (compile_ok=False)")
+    if not suite_rep.report_fresh:
+        errors.append("test report is not fresh (report_fresh=False)")
+    if suite_rep.exit_code != 0:
+        errors.append(f"test command exited with {suite_rep.exit_code}")
+    if suite_rep.failed > 0 or suite_rep.errors > 0:
+        errors.append(f"{suite_rep.failed} failed, {suite_rep.errors} error(s)")
+    executed_set = set(suite_rep.executed_cases)
+    if manifest is not None:
+        baseline = list(manifest.get("executed_cases_baseline") or [])
+        expanded: list[str] = []
+        for info in (manifest.get("mapped_behaviors") or {}).values():
+            if isinstance(info, dict):
+                expanded.extend(str(c) for c in (info.get("expanded_cases") or []))
+        required = sorted(set(expanded))
+        missing = [cid for cid in required if cid not in executed_set]
+        if missing:
+            errors.append(f"missing {len(missing)} frozen expanded_case(s): {missing[0]}")
+        if baseline and len(executed_set) < len(baseline):
+            errors.append(
+                f"executed_cases count regressed ({len(executed_set)} < baseline {len(baseline)})"
+            )
+        req_set = set(required)
+        skipped_mapped = [
+            c.case_id for c in suite_rep.cases
+            if c.case_id in req_set and c.status == "skipped"
+        ]
+        if skipped_mapped:
+            errors.append(f"mapped test(s) skipped: {', '.join(skipped_mapped)}")
+    return (not errors), errors
+
+
 def _run_gate_on_root(
     git_root: Path,
     exec_root: Path,
@@ -150,13 +223,20 @@ def _run_gate_on_root(
     head: str | None = None,
     allow_inline_chg: bool = False,
     features: Sequence[str] = (),
+    mode: str = "merge",
+    retry_count: int = 0,
+    isolated: bool = False,
 ) -> GateReport:
+    if mode not in GATE_MODES:
+        raise ValueError(f"unsupported gate mode {mode!r}; expected one of {GATE_MODES}")
     if not (exec_root / "specs").is_dir():
         raise ValueError(f"{exec_root}: no specs/ directory")
 
     checks: list[GateCheck] = []
+    partitions: dict = {}
     if base:
         protect = protection_report(git_root, base, head or "HEAD", allow_inline_chg=allow_inline_chg)
+        partitions = protect.partitions or build_change_partition_report(git_root, base, head or "HEAD")
         checks.append(GateCheck(
             name="protect",
             ok=protect.ok(),
@@ -337,21 +417,60 @@ def _run_gate_on_root(
                 checks.append(GateCheck(name=f"frozen:{suite_label}", ok=False, detail=str(exc), errors=(str(exc),)))
 
         if contract.runner.get("test_command") or has_adapter_behs:
-            ta_rep = run_test_adapter(contract, exec_root)
-            case_errs = [
-                f"{c.classname}.{c.name}: {c.detail}"
-                for c in ta_rep.cases
-                if c.status in ("failed", "error")
-            ]
-            combined_ta_errs = [*ta_rep.audit_errors, *case_errs]
-            if not combined_ta_errs and not ta_rep.ok:
-                combined_ta_errs.append(ta_rep.detail)
-            checks.append(GateCheck(
-                name=f"test-adapter:{feature_id}",
-                ok=ta_rep.ok,
-                detail=ta_rep.detail,
-                errors=tuple(combined_ta_errs),
-            ))
+            ta_rep = run_test_adapter(contract, exec_root, retry_count=retry_count)
+            suite_rep = ta_rep.to_suite_report()
+            manifest_v2: dict | None = None
+            mf_path = exec_root / "tests" / "frozen" / "manifest.json"
+            if mf_path.is_file():
+                try:
+                    manifest_v2 = load_frozen_manifest_v2(mf_path)
+                except SuiteError:
+                    manifest_v2 = None
+
+            if mode == "merge":
+                merge_ok, merge_errs = _evaluate_suite_report_merge(suite_rep, manifest_v2)
+                case_errs = [
+                    f"{c.classname}.{c.name}: {c.detail}"
+                    for c in ta_rep.cases
+                    if c.status in ("failed", "error")
+                ]
+                combined_ta_errs = [*ta_rep.audit_errors, *merge_errs, *case_errs]
+                ta_ok = ta_rep.ok and merge_ok
+                if not combined_ta_errs and not ta_ok:
+                    combined_ta_errs.append(ta_rep.detail)
+                checks.append(GateCheck(
+                    name=f"test-adapter:{feature_id}",
+                    ok=ta_ok,
+                    detail=ta_rep.detail,
+                    errors=tuple(dict.fromkeys(combined_ta_errs)),
+                ))
+            else:
+                # contract-red mode (full 3-branch matrix implemented in Phase 2)
+                red_errs: list[str] = []
+                if not suite_rep.compile_ok:
+                    red_errs.append("compile_ok=False (compilation failed)")
+                if not suite_rep.report_fresh:
+                    red_errs.append("report_fresh=False (stale report)")
+                if suite_rep.passed > 0:
+                    red_errs.append(f"contract-red requires passed == 0, got {suite_rep.passed} (false green)")
+                if suite_rep.skipped > 0:
+                    red_errs.append(f"contract-red requires skipped == 0, got {suite_rep.skipped}")
+                for c in suite_rep.cases:
+                    if c.status in ("failed", "error"):
+                        short_exc = c.short_exception_type()
+                        if short_exc and short_exc not in CONTRACT_RED_ALLOWED_EXCEPTIONS:
+                            red_errs.append(
+                                f"{c.case_id}: disallowed failure exception {c.exception_type!r}"
+                            )
+                checks.append(GateCheck(
+                    name=f"test-adapter:{feature_id}",
+                    ok=not red_errs and bool(suite_rep.executed_cases),
+                    detail=(
+                        f"contract-red: {suite_rep.failed + suite_rep.errors} red, "
+                        f"{suite_rep.passed} passed, {suite_rep.skipped} skipped"
+                    ),
+                    errors=tuple(red_errs),
+                ))
 
     return GateReport(
         root=str(git_root),
@@ -359,6 +478,10 @@ def _run_gate_on_root(
         head=head if (base or head) else None,
         features=tuple(verified_features),
         checks=tuple(checks),
+        mode=mode,
+        retry_count=retry_count,
+        isolation=ISOLATION_CI_LABEL if isolated else ISOLATION_LOCAL_LABEL,
+        partitions=partitions,
     )
 
 
@@ -370,6 +493,9 @@ def run_gate(
     allow_inline_chg: bool = False,
     features: Sequence[str] = (),
     checkout_head: bool | None = None,
+    mode: str = "merge",
+    retry_count: int = 0,
+    isolated: bool = False,
 ) -> GateReport:
     project_root = Path(root).expanduser().resolve()
     use_checkout = (checkout_head is True) or (checkout_head is None and head is not None)
@@ -385,6 +511,9 @@ def run_gate(
                 head=target_rev,
                 allow_inline_chg=allow_inline_chg,
                 features=features,
+                mode=mode,
+                retry_count=retry_count,
+                isolated=isolated,
             )
     return _run_gate_on_root(
         project_root,
@@ -393,4 +522,7 @@ def run_gate(
         head=head,
         allow_inline_chg=allow_inline_chg,
         features=features,
+        mode=mode,
+        retry_count=retry_count,
+        isolated=isolated,
     )

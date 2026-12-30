@@ -269,6 +269,24 @@ def validate_boundary(boundary: dict) -> list[str]:
     return errors
 
 
+def _validate_inline_known_deviations(value: object) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return ["pack.known_deviations must be a list"]
+    errors: list[str] = []
+    for index, item in enumerate(value):
+        where = f"pack.known_deviations[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"{where} must be a mapping")
+            continue
+        if not item.get("id"):
+            errors.append(f"{where}: missing `id`")
+        if not item.get("reason") and not item.get("symptom"):
+            errors.append(f"{where}: needs `reason` or `symptom`")
+    return errors
+
+
 def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
     errors = _require(pack, ("pack", "version", "boundary", "owner", "updated_at", "behaviors"), "pack")
     if "pack" in pack and (not isinstance(pack["pack"], str) or not pack["pack"]):
@@ -279,6 +297,9 @@ def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
         errors.append(
             f"pack.boundary {pack['boundary']!r} does not match {boundary_id(boundary)!r}"
         )
+    if "known_deviations" in pack:
+        errors.extend(_validate_inline_known_deviations(pack.get("known_deviations")))
+
     declared_paths: set[str] = set()
     if boundary is not None and isinstance(boundary.get("comparators"), list):
         declared_paths = {c.get("path") for c in boundary["comparators"] if isinstance(c, dict)}
@@ -302,21 +323,50 @@ def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
             errors.append(f"{where}: duplicate behavior id {bid!r}")
         else:
             seen.add(bid)
-        for field in ("title", "given", "when", "then"):
-            if not behavior.get(field):
-                errors.append(f"{where}: missing `{field}`")
-        verifier = str(behavior.get("verifier") or "trace").strip().lower()
-        if verifier not in {"trace", "test-adapter"}:
-            errors.append(f"{where}: verifier must be 'trace' or 'test-adapter', got {verifier!r}")
-        if "operation" in behavior and behavior["operation"] is not None:
-            if not isinstance(behavior["operation"], str) or not behavior["operation"].strip():
-                errors.append(f"{where}: `operation` must be a non-empty string")
-        if "operations" in behavior and behavior["operations"] is not None:
-            ops_val = behavior["operations"]
-            if not isinstance(ops_val, list) or not ops_val or not all(
-                isinstance(o, str) and o.strip() for o in ops_val
-            ):
-                errors.append(f"{where}: `operations` must be a non-empty list of strings")
+
+        if not behavior.get("title"):
+            errors.append(f"{where}: missing `title`")
+
+        # Reject legacy v1 fields with explicit migration guidance.
+        if "verifier" in behavior:
+            errors.append(
+                f"{where}: legacy `verifier: {behavior['verifier']!r}` is removed in v2; "
+                "migrate to `evidence: {kind: test, tests: [...]}` or `evidence: {kind: trace, examples: [...]}`"
+            )
+            continue
+        if "test" in behavior:
+            errors.append(
+                f"{where}: legacy single-value `test:` is not supported in v2; "
+                "migrate to `evidence: {kind: test, tests: [...]}`"
+            )
+            continue
+
+        evidence = behavior.get("evidence")
+        has_v2_evidence = isinstance(evidence, dict)
+        if not has_v2_evidence:
+            # Allow trace behaviors written in the classic v1 format (without verifier/test)
+            # so existing trace-only contracts keep validating during migration.
+            if "examples" in behavior and behavior.get("given") and behavior.get("when") and behavior.get("then"):
+                evidence = {"kind": "trace", "examples": behavior.get("examples")}
+            else:
+                errors.append(
+                    f"{where}: missing `evidence` mapping "
+                    "(`evidence: {kind: test, tests: [...]}` or `evidence: {kind: trace, examples: [...]}`)"
+                )
+                continue
+
+        if isinstance(evidence, dict) and "test" in evidence:
+            errors.append(
+                f"{where}: legacy single-value `evidence.test` is not supported in v2; "
+                "use a non-empty list `evidence.tests: [...]`"
+            )
+            continue
+
+        kind = str(evidence.get("kind") or "").strip().lower()
+        if kind not in {"test", "trace"}:
+            errors.append(f"{where}: `evidence.kind` must be 'test' or 'trace', got {evidence.get('kind')!r}")
+            continue
+
         if "outcomes" in behavior and behavior["outcomes"] is not None:
             out_val = behavior["outcomes"]
             declared_outcomes = set((boundary or {}).get("outcomes") or {})
@@ -327,26 +377,18 @@ def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
                     if o not in declared_outcomes:
                         errors.append(f"{where}: outcome {o!r} is not declared in boundary.outcomes")
 
-        examples = behavior.get("examples")
-        if verifier == "test-adapter":
-            tests = behavior.get("tests")
+        if "requirements" in behavior and behavior["requirements"] is not None:
+            reqs = behavior["requirements"]
+            if not isinstance(reqs, list) or not all(isinstance(r, str) and r.strip() for r in reqs):
+                errors.append(f"{where}: `requirements` must be a list of non-empty strings")
+
+        if kind == "test":
+            tests = evidence.get("tests")
             if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
-                errors.append(f"{where}: `verifier: test-adapter` requires a non-empty `tests` list")
-            else:
-                for t_sel in tests:
-                    s = t_sel.strip()
-                    has_sep = ("#" in s and all(p.strip() for p in s.rsplit("#", 1))) or (
-                        "::" in s and all(p.strip() for p in s.rsplit("::", 1))
-                    )
-                    if not has_sep:
-                        errors.append(
-                            f"{where}: test selector {t_sel!r} must qualify method as "
-                            "`ClassName#methodName` or `path/test_file.py::test_name`"
-                        )
-            if examples is not None and (
-                not isinstance(examples, list) or not all(isinstance(e, str) and e for e in examples)
-            ):
-                errors.append(f"{where}: examples must be a list of trace ids")
+                errors.append(f"{where}: `evidence.kind: test` requires a non-empty `evidence.tests` list")
+            tag = evidence.get("tag")
+            if tag is not None and (not isinstance(tag, str) or not tag.strip()):
+                errors.append(f"{where}: `evidence.tag` must be a non-empty string when provided")
             comparators = behavior.get("comparators")
             if comparators is not None:
                 if not isinstance(comparators, list):
@@ -356,8 +398,9 @@ def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
                         if path not in declared_paths:
                             errors.append(f"{where}: comparator {path!r} is not declared in the boundary")
         else:
+            examples = evidence.get("examples")
             if not isinstance(examples, list) or not examples or not all(isinstance(e, str) and e for e in examples):
-                errors.append(f"{where}: examples must be a non-empty list of trace ids")
+                errors.append(f"{where}: `evidence.kind: trace` requires a non-empty `evidence.examples` list")
             comparators = behavior.get("comparators")
             if not isinstance(comparators, list) or not comparators:
                 errors.append(f"{where}: comparators must be a non-empty list")
@@ -365,8 +408,13 @@ def validate_pack(pack: dict, boundary: dict | None = None) -> list[str]:
                 for path in comparators:
                     if path not in declared_paths:
                         errors.append(f"{where}: comparator {path!r} is not declared in the boundary")
-        if "since" not in behavior:
-            errors.append(f"{where}: missing `since`")
+
+        if not has_v2_evidence:
+            for field in ("given", "when", "then"):
+                if not behavior.get(field):
+                    errors.append(f"{where}: missing `{field}`")
+            if "since" not in behavior:
+                errors.append(f"{where}: missing `since`")
         if "invariants" in behavior and not isinstance(behavior["invariants"], list):
             errors.append(f"{where}: invariants must be a list")
     return errors

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -17,6 +19,81 @@ CONTRACT_EXPORT_DIRS: tuple[str, ...] = ("specs", "corpus", "changes", "ledger",
 CONTRACT_EXPORT_FILES: tuple[str, ...] = ("README.md",)
 ADOPT_ALLOWED_PREFIXES: tuple[str, ...] = ("specs/", "corpus/", "changes/", "ledger/", ".github/")
 CHG_FILENAME_RE = re.compile(r"^CHG-[A-Za-z0-9._-]+\.ya?ml$")
+
+DEFAULT_TIER1_PATTERNS: tuple[str, ...] = (
+    "specs/**", "changes/**", "tests/frozen/**", "corpus/**",
+    "factory.yaml", "AGENTS.md", ".github/**",
+    "build.gradle*", "**/build.gradle*",
+    "settings.gradle*", "**/settings.gradle*",
+    "gradle.properties", "**/gradle.properties",
+    "*init.gradle*", "**/*init.gradle*",
+    "gradle.lockfile", "**/gradle.lockfile",
+    "gradle/**", "**/gradle/**",
+    "gradlew*", "**/gradlew*",
+    "pom.xml", "**/pom.xml",
+    ".mvn/**", "**/.mvn/**",
+    "mvnw*", "**/mvnw*",
+    "package.json", "**/package.json",
+    "package-lock.json", "**/package-lock.json",
+    "pnpm-lock.yaml", "**/pnpm-lock.yaml",
+    "yarn.lock", "**/yarn.lock",
+    "tsconfig*.json", "**/tsconfig*.json",
+    "jest.config.*", "**/jest.config.*",
+    "vitest.config.*", "**/vitest.config.*",
+    "src/test/resources/junit-platform.properties",
+    "**/src/test/resources/junit-platform.properties",
+    "src/test/resources/application*.yml",
+    "**/src/test/resources/application*.yml",
+    "src/test/resources/application*.yaml",
+    "**/src/test/resources/application*.yaml",
+    "src/test/resources/application*.properties",
+    "**/src/test/resources/application*.properties",
+    "src/test/resources/META-INF/**",
+    "**/src/test/resources/META-INF/**",
+)
+
+DEFAULT_TIER2_PATTERNS: tuple[str, ...] = (
+    "src/test/**", "**/src/test/**", "test/**", "tests/**",
+)
+
+
+def _match_tier_glob(rel_path: str, pattern: str) -> bool:
+    p = rel_path.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/").lstrip("./")
+    if pat.endswith("/**"):
+        prefix = pat[:-3]
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    if fnmatch.fnmatch(p, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatch(p, pat[3:]):
+        return True
+    return False
+
+
+def is_tier1_path(
+    rel_path: str,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] = (),
+) -> bool:
+    p = rel_path.replace("\\", "/").lstrip("./")
+    if p in {m.replace("\\", "/").lstrip("./") for m in manifest_tier1_files}:
+        return True
+    return any(_match_tier_glob(p, pat) for pat in (*DEFAULT_TIER1_PATTERNS, *tier1_extra))
+
+
+def is_tier2_path(
+    rel_path: str,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] = (),
+    tier2_patterns: Sequence[str] = DEFAULT_TIER2_PATTERNS,
+) -> bool:
+    p = rel_path.replace("\\", "/").lstrip("./")
+    if is_tier1_path(p, tier1_extra=tier1_extra, manifest_tier1_files=manifest_tier1_files):
+        return False
+    return any(_match_tier_glob(p, pat) for pat in tier2_patterns)
 
 
 class WorkspaceError(RuntimeError):
@@ -308,6 +385,101 @@ class WorkspaceManager:
             rejected=tuple(sorted(rejected)),
             forced_proposed=tuple(sorted(forced_proposed)),
         )
+
+    def _load_manifest_tier1_files(self, wt: Path) -> list[str]:
+        mf = wt / "tests" / "frozen" / "manifest.json"
+        if not mf.is_file():
+            return []
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict) or data.get("schema_version") != 2:
+            return []
+        digests = data.get("tier1_digests")
+        if not isinstance(digests, dict):
+            return []
+        return sorted(str(k).replace("\\", "/") for k in digests)
+
+    def check_tier1_paths(
+        self,
+        worktree: str | Path,
+        base_commit: str,
+        *,
+        tier1_extra: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        """Tier-1: strictly read-only (forbids A/M/D/R and untracked files)."""
+        wt = Path(worktree).resolve()
+        mf_files = self._load_manifest_tier1_files(wt)
+        candidates: set[str] = set()
+        for cmd in (
+            ("diff", "--name-only", "-z", base_commit),
+            ("ls-files", "--others", "--exclude-standard", "-z"),
+        ):
+            proc = self._git(wt, *cmd)
+            for item in proc.stdout.split("\0"):
+                if item and not item.startswith(".factory/runs/"):
+                    candidates.add(item)
+        return tuple(sorted(
+            p for p in candidates
+            if is_tier1_path(p, tier1_extra=tier1_extra, manifest_tier1_files=mf_files)
+        ))
+
+    def check_tier2_paths(
+        self,
+        worktree: str | Path,
+        base_commit: str,
+        *,
+        tier1_extra: Sequence[str] = (),
+        approved_test_edits: Sequence[str] = (),
+        tier2_patterns: Sequence[str] = DEFAULT_TIER2_PATTERNS,
+    ) -> tuple[str, ...]:
+        """Tier-2: existing files read-only (forbids M/D/C/R), new files (A) allowed."""
+        wt = Path(worktree).resolve()
+        mf_files = self._load_manifest_tier1_files(wt)
+        approved_set = {p.replace("\\", "/").lstrip("./") for p in approved_test_edits}
+        proc = self._git(wt, "diff", "--name-only", "--diff-filter=MDCR", "-z", base_commit)
+        violations = {
+            item for item in proc.stdout.split("\0")
+            if item
+            and not item.startswith(".factory/runs/")
+            and is_tier2_path(
+                item,
+                tier1_extra=tier1_extra,
+                manifest_tier1_files=mf_files,
+                tier2_patterns=tier2_patterns,
+            )
+            and item.replace("\\", "/").lstrip("./") not in approved_set
+        }
+        return tuple(sorted(violations))
+
+    def check_dual_tier_guardrails(
+        self,
+        worktree: str | Path,
+        base_commit: str,
+        *,
+        tier1_extra: Sequence[str] = (),
+        approved_test_edits: Sequence[str] = (),
+    ) -> ProtectedCheckResult:
+        """Combined Tier-1 (strict A/M/D/R/untracked) + Tier-2 (M/D/C/R only) check."""
+        wt = Path(worktree).resolve()
+        anc = self._git(wt, "merge-base", "--is-ancestor", base_commit, "HEAD", check=False)
+        if anc.returncode != 0:
+            return ProtectedCheckResult(
+                ok=False,
+                violations=("<HEAD does not descend from contract commit>",),
+                history_rewritten=True,
+            )
+        t1 = self.check_tier1_paths(wt, base_commit, tier1_extra=tier1_extra)
+        t2 = self.check_tier2_paths(
+            wt, base_commit,
+            tier1_extra=tier1_extra,
+            approved_test_edits=approved_test_edits,
+        )
+        violations = tuple(
+            [f"tier1:{p}" for p in t1] + [f"tier2:{p}" for p in t2]
+        )
+        return ProtectedCheckResult(ok=not violations, violations=violations, history_rewritten=False)
 
     def check_protected_paths(self, worktree: str | Path, base_commit: str) -> ProtectedCheckResult:
         """L2 check: protected paths must be untouched relative to base_commit (diff + untracked + ignored)."""

@@ -139,7 +139,6 @@ def cmd_approve(args: argparse.Namespace) -> int:
         args.run_id,
         answers=answers,
         accept_chg=args.accept_chg,
-        allow_exclusions=bool(args.allow_exclusions),
     )
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
     return 0

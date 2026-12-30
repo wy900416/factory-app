@@ -328,6 +328,200 @@ def capture_fixtures(traces, root: str | Path, out_dir: str | Path) -> dict[str,
     return requires
 
 
+def _behavior_is_test(behavior: dict) -> bool:
+    ev = behavior.get("evidence")
+    if isinstance(ev, dict):
+        return str(ev.get("kind") or "").strip().lower() == "test"
+    return str(behavior.get("verifier") or "trace").strip().lower() == "test-adapter"
+
+
+def _behavior_tests(behavior: dict) -> list[str]:
+    ev = behavior.get("evidence")
+    raw = ev.get("tests") if isinstance(ev, dict) and "tests" in ev else behavior.get("tests")
+    if not isinstance(raw, list):
+        return []
+    return [str(t).strip() for t in raw if isinstance(t, str) and str(t).strip()]
+
+
+def _behavior_tag(behavior: dict) -> str | None:
+    ev = behavior.get("evidence")
+    if isinstance(ev, dict) and ev.get("tag"):
+        return str(ev["tag"]).strip()
+    if behavior.get("tag"):
+        return str(behavior["tag"]).strip()
+    return None
+
+
+def _behavior_examples(behavior: dict) -> list[str]:
+    ev = behavior.get("evidence")
+    raw = ev.get("examples") if isinstance(ev, dict) and "examples" in ev else behavior.get("examples")
+    if not isinstance(raw, list):
+        return []
+    return [str(e) for e in raw if isinstance(e, str) and e]
+
+
+def _selector_matches_case_id(selector: str, case_id: str) -> bool:
+    """Match a class-level or Class#method selector against a normalized `Class#method` case id."""
+    sel = selector.strip()
+    if not sel:
+        return False
+    if "#" in case_id:
+        tc_cls, tc_method = case_id.rsplit("#", 1)
+    else:
+        tc_cls, tc_method = case_id, ""
+
+    if "#" in sel or "::" in sel:
+        sep = "#" if "#" in sel else "::"
+        s_cls, s_method = sel.rsplit(sep, 1)
+        s_cls = s_cls.strip().replace("/", ".").removesuffix(".java").removesuffix(".py").removesuffix(".ts")
+        s_method = s_method.strip()
+        simple = s_cls.rsplit(".", 1)[-1]
+        cls_ok = (
+            tc_cls == s_cls
+            or tc_cls == simple
+            or tc_cls.endswith("." + simple)
+            or tc_cls.endswith("$" + simple)
+            or tc_cls.endswith("." + s_cls)
+        )
+        if not cls_ok:
+            return False
+        return (
+            tc_method == s_method
+            or tc_method.startswith(s_method + "(")
+            or tc_method.startswith(s_method + "[")
+        )
+
+    s_cls = sel.replace("/", ".").removesuffix(".java").removesuffix(".py").removesuffix(".ts")
+    simple = s_cls.rsplit(".", 1)[-1]
+    return (
+        tc_cls == s_cls
+        or tc_cls == simple
+        or tc_cls.endswith("." + simple)
+        or tc_cls.endswith("$" + simple)
+        or tc_cls.endswith("." + s_cls)
+    )
+
+
+def _find_test_file_for_selector(root: Path, selector: str) -> Path | None:
+    """Locate the test source file matching a selector path or Java/TS class name."""
+    sel = selector.strip().split("#", 1)[0].split("::", 1)[0].strip()
+    if not sel:
+        return None
+    direct = root / sel
+    if direct.is_file():
+        return direct
+    rel_java = sel.replace(".", "/") + ".java"
+    for prefix in ("src/test/java", "test", "tests"):
+        candidate = root / prefix / rel_java
+        if candidate.is_file():
+            return candidate
+    simple = sel.replace("/", ".").removesuffix(".java").rsplit(".", 1)[-1]
+    for pattern in (f"**/src/test/**/{simple}.java", f"**/src/test/**/{simple}.*"):
+        for match in sorted(root.glob(pattern)):
+            if match.is_file():
+                return match
+    return None
+
+
+def expand_behavior_cases(
+    pack: dict,
+    *,
+    executed_cases: Sequence[str] = (),
+    inventory_cases: Sequence[str] = (),
+) -> dict[str, dict]:
+    """Expand `kind: test` behaviors into `ClassName#methodName` entries for `manifest.json`."""
+    universe: list[str] = list(dict.fromkeys([*executed_cases, *inventory_cases]))
+    mapped: dict[str, dict] = {}
+    for beh in pack.get("behaviors") or []:
+        if not isinstance(beh, dict) or not beh.get("id") or not _behavior_is_test(beh):
+            continue
+        bid = str(beh["id"])
+        selectors = _behavior_tests(beh)
+        tag = _behavior_tag(beh)
+        expanded: list[str] = []
+        for sel in selectors:
+            matched = [cid for cid in universe if _selector_matches_case_id(sel, cid)]
+            if matched:
+                expanded.extend(matched)
+            elif "#" in sel or "::" in sel:
+                expanded.append(sel)
+        entry: dict = {
+            "selectors": selectors,
+            "expanded_cases": sorted(dict.fromkeys(expanded)),
+        }
+        if tag:
+            entry["tag"] = tag
+        mapped[bid] = entry
+    return mapped
+
+
+def write_frozen_manifest_v2(
+    root: str | Path,
+    feature: str,
+    pack: dict,
+    *,
+    contract_commit_base: str = "",
+    executed_cases: Sequence[str] = (),
+    inventory_cases: Sequence[str] = (),
+    extra_tier1_files: Sequence[str] = (),
+    out_path: str | Path | None = None,
+) -> dict:
+    """Write v2 `tests/frozen/manifest.json` with expanded cases and Tier-1 SHA-256 digests."""
+    repo = Path(root).resolve()
+    mapped = expand_behavior_cases(
+        pack,
+        executed_cases=executed_cases,
+        inventory_cases=inventory_cases,
+    )
+    all_expanded = sorted(
+        {cid for info in mapped.values() for cid in info.get("expanded_cases") or ()}
+    )
+    digests: dict[str, str] = {}
+    for info in mapped.values():
+        for sel in info.get("selectors") or ():
+            found = _find_test_file_for_selector(repo, sel)
+            if found is not None and found.is_file():
+                rel = found.resolve().relative_to(repo).as_posix()
+                digests[rel] = f"sha256:{sha256_file(found)}"
+    for rel_extra in extra_tier1_files:
+        p = repo / rel_extra
+        if p.is_file():
+            rel = p.resolve().relative_to(repo).as_posix()
+            digests[rel] = f"sha256:{sha256_file(p)}"
+    api_sig = repo / "specs" / feature / "api-signatures.json"
+    if api_sig.is_file():
+        digests[api_sig.relative_to(repo).as_posix()] = f"sha256:{sha256_file(api_sig)}"
+
+    manifest = {
+        "schema_version": 2,
+        "feature": feature,
+        "pack": f"{pack.get('pack', '')}@{pack.get('version', '')}",
+        "contract_commit_base": contract_commit_base,
+        "mapped_behaviors": mapped,
+        "executed_cases_baseline": sorted(dict.fromkeys(all_expanded or list(executed_cases))),
+        "tier1_digests": dict(sorted(digests.items())),
+    }
+    target = Path(out_path) if out_path else (repo / "tests" / "frozen" / "manifest.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest
+
+
+def load_frozen_manifest_v2(path: str | Path) -> dict:
+    """Load and lightly validate a v2 `tests/frozen/manifest.json`."""
+    data = _read_json(Path(path))
+    if data.get("schema_version") != 2:
+        raise SuiteError([f"{path}: expected schema_version == 2, got {data.get('schema_version')!r}"])
+    for key in ("feature", "pack", "mapped_behaviors", "executed_cases_baseline", "tier1_digests"):
+        if key not in data:
+            raise SuiteError([f"{path}: missing `{key}`"])
+    return data
+
+
 def generate(
     boundary: dict,
     pack: dict,
@@ -360,16 +554,16 @@ def generate(
 
     cases: list[dict] = []
     for behavior in pack["behaviors"]:
-        if str(behavior.get("verifier") or "trace").strip().lower() == "test-adapter":
-            for test_sel in behavior.get("tests") or []:
+        if _behavior_is_test(behavior):
+            for test_sel in _behavior_tests(behavior):
                 cases.append({
                     "behavior": behavior["id"],
-                    "trace": f"test:{str(test_sel).strip()}",
+                    "trace": f"test:{test_sel}",
                     "verifier": "test-adapter",
                     "since": behavior.get("since"),
                 })
             continue
-        for example in behavior["examples"]:
+        for example in _behavior_examples(behavior):
             trace = by_id.get(example)
             if trace is None:
                 raise SuiteError([f"behavior {behavior['id']!r}: example {example!r} is not in corpus"])

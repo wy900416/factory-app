@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -40,13 +41,60 @@ _BUILD_IGNORE_DIRS = frozenset({
 _GRADLE_EXECUTABLES = frozenset({
     "gradle", "gradlew", "gradle.bat", "gradlew.bat", "gradlew.cmd",
 })
+_GRADLE_DIST_VERSION_RE = re.compile(r"gradle-(\d+)\.(\d+)(?:\.(\d+))?-")
+_GRADLE_CLI_VERSION_RE = re.compile(r"Gradle\s+(\d+)\.(\d+)(?:\.(\d+))?")
+_GRADLE_TEST_TASK_RE = re.compile(r"^(?::[A-Za-z0-9._:-]+)*:?([A-Za-z]*[Tt]est[A-Za-z0-9_]*)$")
+
+
+def detect_gradle_version(root: str | Path | None) -> tuple[int, int] | None:
+    """Detect Gradle (major, minor) from gradle-wrapper.properties if present."""
+    if root is None:
+        return None
+    base = Path(root).resolve()
+    props_candidates = [
+        base / "gradle" / "wrapper" / "gradle-wrapper.properties",
+    ]
+    for parent in base.parents:
+        props_candidates.append(parent / "gradle" / "wrapper" / "gradle-wrapper.properties")
+        if (parent / ".git").exists():
+            break
+    for props in props_candidates:
+        if not props.is_file():
+            continue
+        try:
+            text = props.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.strip().startswith("distributionUrl"):
+                m = _GRADLE_DIST_VERSION_RE.search(line)
+                if m:
+                    return (int(m.group(1)), int(m.group(2)))
+    return None
+
+
+def _is_gradle_test_task(token: str) -> bool:
+    if token.startswith("-"):
+        return False
+    m = _GRADLE_TEST_TASK_RE.match(token)
+    return bool(m)
 
 
 def apply_gradle_settings(
     cmd: Sequence[str],
     runner_config: Mapping[str, Any] | None = None,
+    *,
+    root: str | Path | None = None,
+    gradle_version: tuple[int, int] | None = None,
+    force_no_build_cache: bool = False,
+    force_rerun_test_tasks: bool = False,
 ) -> list[str]:
-    """Append `--max-workers=<N>` and `--no-daemon` to Gradle commands when configured."""
+    """Append Gradle worker, daemon, cache-bypass, and task-level `--rerun` flags.
+
+    Never injects global `--rerun-tasks` to avoid rebuilding upstream modules.
+    For Gradle >= 7.6, appends `--rerun` right after each test task when
+    `force_rerun_test_tasks` is enabled (or `runner_config["gradle_rerun"]` is True).
+    """
     tokens = [str(x) for x in cmd]
     if not tokens:
         return []
@@ -83,6 +131,23 @@ def apply_gradle_settings(
         no_daemon = bool(raw_no_daemon)
     if no_daemon and "--no-daemon" not in tokens and "--daemon" not in tokens:
         tokens.append("--no-daemon")
+
+    no_build_cache = force_no_build_cache or bool(cfg.get("gradle_no_build_cache", False))
+    if no_build_cache and "--no-build-cache" not in tokens:
+        tokens.append("--no-build-cache")
+
+    want_rerun = force_rerun_test_tasks or bool(cfg.get("gradle_rerun", False))
+    if want_rerun:
+        gver = gradle_version if gradle_version is not None else detect_gradle_version(root)
+        if gver is not None and gver >= (7, 6):
+            updated: list[str] = []
+            for idx, tok in enumerate(tokens):
+                updated.append(tok)
+                if idx > 0 and _is_gradle_test_task(tok):
+                    next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                    if next_tok != "--rerun":
+                        updated.append("--rerun")
+            tokens = updated
 
     return tokens
 
