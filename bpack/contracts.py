@@ -762,42 +762,6 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
                     for err in exc.errors:
                         issues.append({"level": "error", "code": "corpus.invalid", "message": err})
 
-                # Static genuine-assertion & behavioral-anchor audit for `verifier: test-adapter` behaviors
-                from bpack.test_adapter import audit_mapped_tests, mapped_test_behaviors
-
-                if mapped_test_behaviors(contract.pack) and not contract.errors:
-                    for a_err in audit_mapped_tests(contract, root):
-                        issues.append({
-                            "level": "error",
-                            "code": "contract.invalid_mapped_test",
-                            "message": f"{fdir.name}: {a_err}",
-                        })
-
-                # Requirement (`FR-*`) completeness check against spec.md
-                from bpack.coverage import extract_declared_requirements
-
-                spec_path = fdir / "spec.md"
-                spec_text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
-                declared_frs = extract_declared_requirements(spec_text)
-                if declared_frs:
-                    tmat = trace_matrix(root, fdir)
-                    req_map = tmat.get("requirements") or {}
-                    oq_blob = " ".join(q.get("question", "") for q in oqs)
-                    for rid in declared_frs:
-                        info = req_map.get(rid)
-                        if info and info.get("behaviors") and info.get("traces"):
-                            continue
-                        if rid in oq_blob:
-                            continue
-                        issues.append({
-                            "level": "error",
-                            "code": "contract.uncovered_requirement",
-                            "message": (
-                                f"{fdir.name}: declared requirement {rid!r} in spec.md has no covering "
-                                "behavior (`requirements: [...]`) and executable corpus trace"
-                            ),
-                        })
-
         errs = sum(1 for i in issues if i["level"] == "error")
         warns = sum(1 for i in issues if i["level"] == "warning")
         total_errors += errs
@@ -937,146 +901,23 @@ def build_discover_prompt(
     )
     surface_block = ""
     if root is not None:
-        from bpack.discovery import discover_business_surface, format_discovered_surface_markdown
+        from bpack.discovery import discover_test_inventory
 
-        surface = discover_business_surface(root, source)
-        md = format_discovered_surface_markdown(surface)
-        if md:
-            surface_block = md + "\n"
-    source_example = source or "src/app.py"
+        inv = discover_test_inventory(root, source)
+        if inv.get("test_classes"):
+            lines = ["## Discovered Test Inventory", ""]
+            for tc in inv["test_classes"][:50]:
+                tags = f" tags={tc['tags']}" if tc.get("tags") else ""
+                lines.append(f"- `{tc['name']}` ({len(tc.get('methods', []))} method(s)){tags}")
+            surface_block = "\n".join(lines) + "\n\n"
     return (
-        f"# Brownfield Behavior Discovery (`{feature_id}`)\n\n"
+        f"# Brownfield Test-Inventory Discovery (`{feature_id}`)\n\n"
         f"{src_note}"
         f"{surface_block}"
-        f"Inspect the existing implementation (read-only; do NOT modify source code) and draft these files\n"
-        f"following the **exact** schemas and field names below so `bp check-contract` passes.\n\n"
-        f"## Required Files\n\n"
-        f"1. `specs/systems/<system>.boundary.yaml`\n"
-        f"2. `specs/{feature_id}/behaviors.yaml`\n"
-        f"3. `specs/{feature_id}/corpus.jsonl`\n"
-        f"4. `specs/{feature_id}/runner.yaml`\n"
-        f"5. `changes/CHG-*.yaml` (proposed change scope referencing the pack, boundary, and behaviors)\n"
-        f"6. Record any confirmed legacy bugs in `ledger/known-deviations.yaml` instead of blessing them as desired requirements.\n\n"
-        f"## Schema Rules & Valid Enumerations\n\n"
-        f"### 1. `specs/systems/<system>.boundary.yaml`\n"
-        f"- **Mandatory top-level keys**: `system`, `owner`, `version`, `declared_at`, `faces`, `outcomes`, `state`, `env`, `comparators`, `unknowns`.\n"
-        f"- `faces`: mapping with keys `upstream` (non-empty list), `user` (non-empty list), `downstream` (list; `[]` allowed).\n"
-        f"  - `faces.upstream[]`: requires `protocol` (`cli` | `http` | `kafka`) and non-empty string list `operations`.\n"
-        f"  - `faces.user[]`: requires `surface` (string) and non-empty string list `observables`.\n"
-        f"  - `faces.downstream[]`: requires unique `name` and `kind` (`http` needs `base_url_env`, optional `record_headers`; `kafka` needs `bootstrap_env`, optional `topics`).\n"
-        f"- `outcomes`: non-empty mapping of `<outcome_name>: <description>` (both non-empty strings).\n"
-        f"- `state`: mapping of `<store_name>: {{mode: ...}}`. Valid `mode` values:\n"
-        f"  - `read-only`: requires `paths`\n"
-        f"  - `inside`: requires `snapshot` and `reset`, OR `kind` (`fs` | `sqlite`) and relative `target`\n"
-        f"  - `outside`: requires `replay` and `contract`\n"
-        f"  - `shared`: requires `contract`\n"
-        f"- `env`: mapping requiring `clock` (`fixed` | `injectable` | `real`, or `{{mode: <one of those>}}`).\n"
-        f"- `comparators`: non-empty list of objects with `path` and `mode`. Valid `mode` values:\n"
-        f"  - `exact`, `normalized` (`mask-timestamp`, `mask-json-field`), `invariant` / `membership` (`unique`, `sorted`, `non-empty`, `uuid`, `base62-6`, `one-of`), `distributional`, `sequence`.\n"
-        f"- `unknowns`: MUST be `[]` (empty list) to pass validation.\n\n"
-        f"### 2. `specs/{feature_id}/behaviors.yaml`\n"
-        f"- **Mandatory top-level keys**: `pack`, `version`, `boundary` (must equal `<system>@<version>`), `owner`, `updated_at`, `behaviors`.\n"
-        f"- `behaviors[]`: non-empty list; each item requires `id` (unique, e.g. `BEH-1`), `title`, `given`, `when`, `then`, `examples` (non-empty list of trace IDs in `corpus.jsonl`), `since` (e.g. `<pack>@<version>`), `comparators` (non-empty list of paths declared in `boundary.comparators`). Also include `requirements: [FR-001]` for traceability.\n\n"
-        f"### 3. `specs/{feature_id}/corpus.jsonl`\n"
-        f"- One JSON object per line.\n"
-        f"- **Mandatory fields**: `id`, `behavior` (matches a `BEH-*` id), `boundary` (matches `<system>@<version>`), `outcome` (key in `boundary.outcomes`), `inbound` (object), `state` (non-empty object; if `paths` is used, boundary must declare a `read-only` store), `env` (non-empty object with `clock`), `outbound` (object matching every comparator path in its behavior), `source` (`prod` | `test` | `hand`).\n\n"
-        + _protocol_io_schema_doc()
-        + f"### 4. `specs/{feature_id}/runner.yaml`\n"
-        f"- Keys: `source` (entry file/jar, resolved relative to repo root or `runner.yaml` `root`), `root` (working directory for execution, e.g. `.` or monorepo subproject `services/order-app`), optional `build` (command list or string run automatically when `source` is missing or stale, e.g. `[\"mvn\", \"-B\", \"-DskipTests\", \"package\"]`), optional `build_cwd` (defaults to `root`; set to `.` for root multi-module builds like `mvn -B -pl services/order-app -am -DskipTests package`), optional `build_timeout` (seconds, default `600`), optional `interpreter` (command prefix list), `protocol` (`cli` | `http` | `kafka`), `commands` / `routes` / `topics`, `serve_args`, `port_env`, `health_path`, `startup_timeout`, `bootstrap_env`, `drain_timeout`, `settle_ms`, `exit_mode`.\n"
-        f"- **Monorepo & compiled artifacts (Java JAR / Go / Rust)**:\n"
-        f"  - For a monorepo subproject (e.g. `services/order-app`), set `root: services/order-app` so traces and relative fixtures execute inside that subproject directory, and scope `boundary.yaml` / `behaviors.yaml` strictly to that subproject.\n"
-        f"  - Whenever `source` is a gitignored build artifact (like `target/app.jar` or `build/libs/app.jar`), you **MUST** declare `build:` in `runner.yaml`! Clean-tree verification (`bp gate --checkout-head`) exports a fresh `git archive` without untracked files and relies on `runner.yaml`'s `build:` command to produce the artifact.\n"
-        f"- **External dependencies, scenarios & integration-test adapter (P1)**:\n"
-        f"  - `services`: optional list of existing simulators/daemons started before and stopped after each trace (`name`, `command`, optional `cwd`, `env`, `port_env`, `url_env`, `health_path`, `ready_tcp`, `startup_timeout`, `stop_timeout`).\n"
-        f"  - `env` / `scenarios`: define base `env:` and named scenario profiles (`enabled`, `disabled`, `failure`) under `scenarios:` with per-profile `env:`, `args:`, and `services:` overrides; select per trace via `trace.env.scenario` (plus optional `trace.env.env` / `trace.env.args` / `trace.env.services`).\n"
-        f"  - `adapter` / `test_command` / `report_path` / `test_behaviors`: reuse existing JUnit/Maven/Gradle/pytest integration tests as a fail-closed `test-adapter:<feature>` gate check.\n"
-        f"- **Multi-protocol applications**:\n"
-        f"  - Declare **every** upstream protocol (`cli`, `http`, `kafka`) exposed by the application under `boundary.faces.upstream`, and every external dependency under `boundary.faces.downstream` (`http`, `kafka`).\n"
-        f"  - To verify multiple protocols in one feature slice, **omit** `protocol:` in `runner.yaml` so `bpack` routes each trace by its `inbound` shape (`argv` -> `cli`, `method`/`path` or `requests` -> `http`, `topic` or `messages` -> `kafka`), and include all matching surface lists (`commands`, `routes`, `topics`) in `runner.yaml` (required for non-Python runners; Python runners auto-scan each active protocol when omitted).\n"
-        f"  - To scope a feature slice to a single protocol on a shared multi-protocol boundary, set `protocol: cli|http|kafka` explicitly in `runner.yaml`.\n"
-        f"  - Every declared HTTP operation and Kafka topic must have at least one corpus trace, and every declared outcome must have at least one corpus trace.\n"
-        f"- **Language-specific guidance**:\n"
-        f"  - Python CLI: `source: src/app.py`, `root: .` (defaults to `python`).\n"
-        f"  - Java CLI (JAR): `root: .` (or subproject dir), `build: [\"mvn\", \"-B\", \"-DskipTests\", \"package\"]`, `source: target/app.jar`, `interpreter: [\"java\", \"-jar\"]`, `commands: [...]`.\n"
-        f"  - Java / Spring Boot HTTP service (single repo or monorepo subproject): `root: services/order-app`, `build: [\"mvn\", \"-B\", \"-DskipTests\", \"package\"]` (or `build_cwd: .` with `[\"mvn\", \"-B\", \"-pl\", \"services/order-app\", \"-am\", \"-DskipTests\", \"package\"]`), `source: target/order-app.jar`, `interpreter: [\"java\", \"-jar\"]`, `protocol: http`, `port_env: SERVER_PORT`, `health_path: /actuator/health`, `startup_timeout: 60`, `routes: [...]`.\n\n"
-        f"### 5. `changes/CHG-*.yaml`\n"
-        f"- **Mandatory top-level keys**: `change` (e.g. `CHG-1`), `pack` (must equal `<pack>@<version>` from `behaviors.yaml`), `boundary` (must equal `<system>@<version>` from `behaviors.yaml`), `behaviors` (non-empty list of unique `BEH-*` IDs from `behaviors.yaml`), `status` (`proposed` before human approval).\n"
-        f"- Recommended keys: `reason`, `owner`, `declared_at` (`YYYY-MM-DD`).\n\n"
-        f"## Valid Worked Example\n\n"
-        f"`specs/systems/app.boundary.yaml`:\n"
-        f"```yaml\n"
-        f"system: app\n"
-        f"version: 1\n"
-        f"owner: team\n"
-        f"declared_at: '2026-01-01'\n"
-        f"faces:\n"
-        f"  upstream:\n"
-        f"    - protocol: cli\n"
-        f"      operations: [run]\n"
-        f"      auth: none\n"
-        f"  user:\n"
-        f"    - surface: terminal\n"
-        f"      observables: [exit_code, stdout, stderr]\n"
-        f"  downstream: []\n"
-        f"outcomes:\n"
-        f"  ok: exits 0 with expected output\n"
-        f"state:\n"
-        f"  files:\n"
-        f"    mode: read-only\n"
-        f"    paths: per trace\n"
-        f"    reset: none\n"
-        f"env:\n"
-        f"  clock:\n"
-        f"    mode: real\n"
-        f"  network: none\n"
-        f"comparators:\n"
-        f"  - path: exit_code\n"
-        f"    mode: exact\n"
-        f"  - path: stdout\n"
-        f"    mode: exact\n"
-        f"  - path: stderr\n"
-        f"    mode: exact\n"
-        f"exclude: []\n"
-        f"unknowns: []\n"
-        f"```\n\n"
-        f"`specs/{feature_id}/behaviors.yaml`:\n"
-        f"```yaml\n"
-        f"pack: app/cli\n"
-        f"version: 1\n"
-        f"boundary: app@1\n"
-        f"owner: team\n"
-        f"updated_at: '2026-01-01'\n"
-        f"behaviors:\n"
-        f"  - id: BEH-1\n"
-        f"    title: basic echo behavior\n"
-        f"    requirements: [FR-001]\n"
-        f"    examples: [TR-0001]\n"
-        f"    given: a single argument\n"
-        f"    when: invoked with run\n"
-        f"    then: prints the expected output and exits 0\n"
-        f"    comparators: [exit_code, stdout, stderr]\n"
-        f"    invariants: []\n"
-        f"    since: app/cli@1\n"
-        f"```\n\n"
-        f"`specs/{feature_id}/corpus.jsonl`:\n"
-        f"```json\n"
-        f"{{\"id\": \"TR-0001\", \"behavior\": \"BEH-1\", \"boundary\": \"app@1\", \"outcome\": \"ok\", \"inbound\": {{\"argv\": [\"hello\"]}}, \"state\": {{\"paths\": []}}, \"env\": {{\"clock\": \"2026-01-01T00:00:00Z\"}}, \"outbound\": {{\"exit_code\": 0, \"stdout\": \"hello\\n\", \"stderr\": \"\"}}, \"source\": \"hand\"}}\n"
-        f"```\n\n"
-        f"`specs/{feature_id}/runner.yaml`:\n"
-        f"```yaml\n"
-        f"source: {source_example}\n"
-        f"root: .\n"
-        f"commands: [run]\n"
-        f"```\n\n"
-        f"`changes/CHG-1.yaml`:\n"
-        f"```yaml\n"
-        f"change: CHG-1\n"
-        f"pack: app/cli@1\n"
-        f"boundary: app@1\n"
-        f"behaviors: [BEH-1]\n"
-        f"reason: adopt baseline for {feature_id}\n"
-        f"owner: team\n"
-        f"status: proposed\n"
-        f"declared_at: '2026-01-01'\n"
-        f"```\n"
+        f"Inspect the existing implementation and tests (read-only; do NOT modify source code).\n"
+        f"Draft `specs/systems/<system>.boundary.yaml`, `specs/{feature_id}/behaviors.yaml`,\n"
+        f"`specs/{feature_id}/corpus.jsonl` (only for CLI/HTTP/Kafka/TCP boundaries),\n"
+        f"`specs/{feature_id}/runner.yaml`, and `changes/CHG-*.yaml`.\n\n"
+        f"### `changes/CHG-*.yaml`\n"
+        f"- **Mandatory top-level keys**: `change`, `pack`, `boundary`, `behaviors`, `status` (`proposed`).\n"
     )

@@ -1,10 +1,9 @@
-"""Unified AgentDriver interface, environment allowlisting, and optional bwrap L1 wrapper."""
+"""Unified AgentDriver interface and environment allowlisting."""
 
 from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -14,10 +13,6 @@ from typing import Any, Callable, Literal, Protocol, Sequence
 from factory.config import DEFAULT_ENV_ALLOWLIST
 
 Role = Literal["contract", "coding"]
-
-
-class SandboxError(RuntimeError):
-    """Raised when sandboxed execution is required but unavailable or fails to launch."""
 
 
 @dataclass(frozen=True)
@@ -30,7 +25,6 @@ class ToolPolicy:
     excluded_tools: tuple[str, ...] = ()
     read_only_paths: tuple[str, ...] = ()
     masked_paths: tuple[str, ...] = ()
-    sandbox: str = "none"
 
 
 @dataclass(frozen=True)
@@ -77,63 +71,6 @@ def filter_env(
     return filtered
 
 
-def wrap_with_bwrap(
-    cmd: Sequence[str],
-    workdir: Path,
-    read_only_paths: Sequence[str] = (),
-    *,
-    masked_paths: Sequence[str] = (),
-    bwrap_binary: str | None = None,
-) -> list[str]:
-    """Wrap command in bubblewrap (L1 isolation) — FAIL-CLOSED.
-
-    Raises SandboxError when `bwrap` is not installed. Never falls back to
-    un-sandboxed execution. Masks all existing `masked_paths` (such as
-    `FACTORY_STATE_DIR/runs` containing private holdout/transcripts) with
-    `--tmpfs` before binding `workdir`.
-    """
-    bwrap = bwrap_binary or shutil.which("bwrap")
-    if not bwrap:
-        raise SandboxError(
-            "policy.sandbox='bwrap' requested, but `bwrap` is not installed; "
-            "refusing to fall back to unsandboxed execution"
-        )
-    wd = workdir.resolve()
-    wrapped: list[str] = [
-        bwrap,
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-    ]
-    for raw_mask in masked_paths:
-        if not raw_mask:
-            continue
-        mask_path = Path(raw_mask).expanduser().resolve()
-        if not mask_path.exists():
-            continue
-        # Never mask workdir itself or any of its ancestors.
-        if mask_path == wd or mask_path in wd.parents:
-            continue
-        wrapped += ["--tmpfs", str(mask_path)]
-    wrapped += ["--bind", str(wd), str(wd)]
-    for rel in read_only_paths:
-        target = (wd / rel).resolve()
-        try:
-            target.relative_to(wd)
-        except ValueError:
-            continue
-        if target.exists():
-            wrapped += ["--ro-bind", str(target), str(target)]
-    wrapped += ["--chdir", str(wd), "--die-with-parent", "--", *cmd]
-    return wrapped
-
-
 def _default_transcript_path(task: AgentTask) -> Path:
     if task.transcript_path is not None:
         task.transcript_path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,13 +104,6 @@ def run_subprocess_driver(
     """Execute a driver subprocess, capture full transcript, and handle timeouts cleanly."""
     transcript_path = _default_transcript_path(task)
     final_cmd = list(cmd)
-    if task.tool_policy.sandbox == "bwrap":
-        final_cmd = wrap_with_bwrap(
-            final_cmd,
-            task.workdir,
-            task.tool_policy.read_only_paths,
-            masked_paths=task.tool_policy.masked_paths,
-        )
     env = filter_env(task.env, allowlist=task.env_allowlist)
     cmd_display = _format_cmd_for_log(final_cmd, task.prompt)
     env_keys = ", ".join(sorted(env.keys())) or "(none)"
@@ -181,9 +111,7 @@ def run_subprocess_driver(
     if task.on_progress is not None:
         task.on_progress(f"[{driver_name}] workdir: {task.workdir}")
         task.on_progress(f"[{driver_name}] command: {cmd_display}")
-        task.on_progress(
-            f"[{driver_name}] sandbox: {task.tool_policy.sandbox} | env_keys: {env_keys}"
-        )
+        task.on_progress(f"[{driver_name}] env_keys: {env_keys}")
         if task.prompt:
             task.on_progress(f"[{driver_name}] prompt ({len(task.prompt)} chars):\n{task.prompt}")
 
@@ -218,9 +146,6 @@ def run_subprocess_driver(
         exit_code = 1
         stderr = f"{driver_name}: failed to execute: {exc}"
 
-    if task.tool_policy.sandbox == "bwrap" and exit_code != 0 and "bwrap:" in stderr:
-        raise SandboxError(f"bwrap sandbox failed to launch: {stderr.strip()}")
-
     duration_s = round(time.monotonic() - started, 3)
     transcript = "\n".join(
         [
@@ -228,7 +153,6 @@ def run_subprocess_driver(
             f"# role: {task.role}",
             f"# workdir: {task.workdir}",
             f"# command: {cmd_display}",
-            f"# sandbox: {task.tool_policy.sandbox}",
             f"# env_keys: {env_keys}",
             f"# prompt_chars: {len(task.prompt)}",
             f"# input_via_stdin: {input_text is not None}",

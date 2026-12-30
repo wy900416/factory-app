@@ -72,8 +72,6 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheckItem, ...] = field(default_factory=tuple)
-    coverage_complete: bool = True
-    coverage: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -83,7 +81,7 @@ class GateReport:
     def tests_passed(self) -> bool:
         test_checks = [
             c for c in self.checks
-            if c.name.startswith(("check:", "frozen:", "holdout:", "test-adapter:"))
+            if c.name.startswith(("check:", "frozen:", "test-adapter:"))
         ]
         return bool(test_checks) and all(c.ok for c in test_checks)
 
@@ -99,7 +97,6 @@ class GateReport:
             "head": self.head,
             "ok": self.ok,
             "tests_passed": self.tests_passed,
-            "coverage_complete": self.coverage_complete and self.ok,
             "exit_code": self.exit_code,
             "features": list(self.features),
             "summary": {
@@ -107,7 +104,6 @@ class GateReport:
                 "passed": passed,
                 "failed": len(self.checks) - passed,
             },
-            "coverage": dict(self.coverage),
             "checks": [check.to_dict() for check in self.checks],
         }
 
@@ -143,37 +139,10 @@ class CheckReport:
 
 
 @dataclass(frozen=True)
-class ReconcileReport:
-    ok: bool
-    traces: int
-    errors: tuple[str, ...]
-    warnings: tuple[str, ...]
-    raw: dict[str, Any]
-
-    def to_dict(self) -> dict[str, Any]:
-        return self.raw
-
-
-@dataclass(frozen=True)
 class DiscriminatingReport:
     ok: bool
     feature: str
     errors: tuple[str, ...]
-    raw: dict[str, Any]
-
-    def to_dict(self) -> dict[str, Any]:
-        return self.raw
-
-
-@dataclass(frozen=True)
-class CoverageCheckReport:
-    ok: bool
-    coverage_complete: bool
-    status: str
-    summary: dict[str, Any]
-    errors: tuple[str, ...]
-    warnings: tuple[str, ...]
-    exclusions_requiring_signoff: tuple[str, ...]
     raw: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
@@ -404,69 +373,17 @@ class GateRunner:
             raise GateExecutionError(f"bp discover failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return proc.stdout
 
-    def discover_surface(self, root: str | Path, *, source: str | None = None) -> dict[str, Any]:
-        argv = ["discover", "--root", str(Path(root).resolve()), "--json"]
-        if source:
-            argv += ["--source", source]
-        proc = self._run_bp(argv)
-        if proc.returncode != 0:
-            raise GateExecutionError(
-                f"bp discover --json failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        return self._parse_json(proc, "bp discover --json")
-
-    def coverage(
-        self,
-        root: str | Path,
-        *,
-        feature: str,
-        source: str | None = None,
-        required_frs: Sequence[str] = (),
-        discovered_surface: dict[str, Any] | None = None,
-        timeout_s: int = 120,
-    ) -> CoverageCheckReport:
-        argv = ["coverage", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
-        if source:
-            argv += ["--source", source]
-        for fr in required_frs:
-            if fr:
-                argv += ["--required-fr", str(fr)]
-        if discovered_surface is not None:
-            argv += ["--discovered-surface-json", json.dumps(discovered_surface, ensure_ascii=False)]
-        proc = self._run_bp(argv, timeout_s=timeout_s)
-        if proc.returncode not in (0, 1):
-            raise GateExecutionError(
-                f"bp coverage failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
-            )
-        data = self._parse_json(proc, "bp coverage")
-        return CoverageCheckReport(
-            ok=bool(data.get("ok", proc.returncode == 0)),
-            coverage_complete=bool(data.get("coverage_complete", False)),
-            status=str(data.get("status") or ""),
-            summary=dict(data.get("summary") or {}),
-            errors=tuple(str(x) for x in (data.get("errors") or ())),
-            warnings=tuple(str(x) for x in (data.get("warnings") or ())),
-            exclusions_requiring_signoff=tuple(str(x) for x in (data.get("exclusions_requiring_signoff") or ())),
-            raw=data,
-        )
-
     def freeze(
         self,
         root: str | Path,
         feature: str,
         *,
         out: str | Path | None = None,
-        holdout_out: str | Path | None = None,
-        require_holdout: bool = False,
         verify_discriminating: bool = False,
     ) -> str:
         argv = ["freeze", "--root", str(Path(root).resolve()), "--feature", feature]
         if out is not None:
             argv += ["--out", str(Path(out).resolve())]
-        if holdout_out is not None:
-            argv += ["--holdout-out", str(Path(holdout_out).resolve())]
-        if require_holdout:
-            argv.append("--require-holdout")
         if verify_discriminating:
             argv.append("--verify-discriminating")
         proc = self._run_bp(argv)
@@ -480,20 +397,6 @@ class GateRunner:
         if proc.returncode not in (0, 1):
             raise GateExecutionError(f"bp check failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return CheckReport(ok=proc.returncode == 0, exit_code=proc.returncode, raw=self._parse_json(proc, "bp check"))
-
-    def reconcile(self, root: str | Path, *, feature: str, timeout_s: int = 120) -> ReconcileReport:
-        argv = ["reconcile", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
-        proc = self._run_bp(argv, timeout_s=timeout_s)
-        if proc.returncode not in (0, 1):
-            raise GateExecutionError(f"bp reconcile failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
-        data = self._parse_json(proc, "bp reconcile")
-        return ReconcileReport(
-            ok=bool(data.get("ok", proc.returncode == 0)),
-            traces=int(data.get("traces") or 0),
-            errors=tuple(str(i) for i in (data.get("errors") or ())),
-            warnings=tuple(str(i) for i in (data.get("warnings") or ())),
-            raw=data,
-        )
 
     def check_discriminating(self, root: str | Path, *, feature: str, timeout_s: int = 300) -> DiscriminatingReport:
         argv = ["check-discriminating", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
@@ -551,7 +454,6 @@ class GateRunner:
         allow_inline_chg: bool = False,
         features: Sequence[str] = (),
         checkout_head: bool = False,
-        holdout: str | Path | None = None,
         timeout_s: int = 600,
     ) -> GateReport:
         argv = ["gate", "--root", str(Path(root).resolve()), "--format", "json"]
@@ -568,8 +470,6 @@ class GateRunner:
             argv.append("--checkout-head")
         elif head is None:
             argv.append("--no-checkout-head")
-        if holdout is not None:
-            argv += ["--holdout", str(Path(holdout).resolve())]
         proc = self._run_bp(argv, timeout_s=timeout_s)
         if proc.returncode not in (0, 1):
             raise GateExecutionError(f"bp gate failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
@@ -589,6 +489,4 @@ class GateRunner:
             head=data.get("head"),
             features=tuple(str(f) for f in (data.get("features") or ())),
             checks=checks,
-            coverage_complete=bool(data.get("coverage_complete", True)),
-            coverage=dict(data.get("coverage") or {}),
         )

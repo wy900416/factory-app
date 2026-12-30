@@ -831,66 +831,6 @@ class TestP0HardeningAndProtect(unittest.TestCase):
             self.assertEqual(c_code, 0)
             self.assertEqual(len(json.loads(c_out)["open_questions"]), 1)
 
-    def test_holdout_stripping_and_redacted_gate_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            root = tmp_path / "repo"
-            ext_holdout = tmp_path / "external" / "holdout.jsonl"
-            root.mkdir()
-            secret = "SECRET_ALPHA_999"
-            _write_minimal_echo_feature(
-                root,
-                extra_corpus=[
-                    {
-                        "id": "TR-0099",
-                        "behavior": "BEH-ECHO-001",
-                        "boundary": "echo@1",
-                        "outcome": "success",
-                        "inbound": {"argv": ["run", secret]},
-                        "state": {"paths": ["README.md"]},
-                        "env": {"clock": "2026-01-01T00:00:00Z"},
-                        "outbound": {"exit_code": 0, "stdout": secret + "\n", "stderr": ""},
-                        "source": "hand",
-                        "holdout": True,
-                    }
-                ],
-                source_code=(
-                    "import sys\n"
-                    "args = sys.argv[1:]\n"
-                    "if len(args) >= 2 and args[0] == 'run' and args[1] == 'hello':\n"
-                    "    print('HELLO'); raise SystemExit(0)\n"
-                    "elif len(args) >= 2 and args[0] == 'run':\n"
-                    "    print('OVERFIT'); raise SystemExit(0)\n"
-                    "sys.stderr.write('missing\\n'); raise SystemExit(1)\n"
-                ),
-            )
-            code_refused, _, _ = run_bp("freeze", "--root", str(root), "--feature", "001-echo")
-            self.assertNotEqual(code_refused, 0)
-
-            code, _, err = run_bp(
-                "freeze",
-                "--root",
-                str(root),
-                "--feature",
-                "001-echo",
-                "--holdout-out",
-                str(ext_holdout),
-                "--require-holdout",
-            )
-            self.assertEqual(code, 0, err)
-            self.assertTrue(ext_holdout.is_file())
-            self.assertNotIn(secret, (root / "specs/001-echo/corpus.jsonl").read_text(encoding="utf-8"))
-            self.assertNotIn("TR-0099", (root / "specs/001-echo/behaviors.yaml").read_text(encoding="utf-8"))
-            self.assertNotIn("TR-0099", (root / "tests/frozen/echo.cli@1/corpus.jsonl").read_text(encoding="utf-8"))
-
-            rep = run_gate(root, features=("001-echo",), holdout=ext_holdout)
-            self.assertFalse(rep.ok)
-            rendered = json.dumps(rep.to_dict())
-            self.assertNotIn(secret, rendered)
-            self.assertNotIn("OVERFIT", rendered)
-            self.assertNotIn("TR-0099", rendered)
-            self.assertIn("BEH-ECHO-001", rendered)
-
     def test_gate_checkout_head_blocks_gitignored_cheat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

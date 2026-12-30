@@ -1,7 +1,7 @@
 """Persistent run store stored OUTSIDE the target repository by default.
 
 All mutable run artifacts (`state.json`, `events.jsonl`, `prompts/`,
-`transcripts/`, `holdout/`) live under:
+`transcripts/`) live under:
 
     $FACTORY_STATE_DIR/runs/<repo_slug_hash>/<run_id>/
     (default: ~/.local/share/factory-app/runs/<repo_slug_hash>/<run_id>/)
@@ -36,7 +36,7 @@ from typing import Any
 
 from factory.models import RunState, json_safe, utc_now_iso
 
-RUN_SUBDIRS = ("prompts", "transcripts", "gate-reports", "holdout")
+RUN_SUBDIRS = ("prompts", "transcripts", "gate-reports")
 RUN_ID_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{4})$")
 
 
@@ -59,7 +59,7 @@ def repo_slug_hash(repo_root: Path) -> str:
 
 
 class RunStore:
-    """Manages external state.json, events.jsonl, locks, workspaces, and holdout artifacts."""
+    """Manages external state.json, events.jsonl, locks, and workspaces."""
 
     def __init__(
         self,
@@ -94,9 +94,6 @@ class RunStore:
 
     def _writable_run_dir(self, run_id: str) -> Path:
         return self.runs_dir / self._validate_run_id(run_id)
-
-    def _holdout_root(self) -> Path:
-        return self.state_base / "runs"
 
     @contextmanager
     def _flock(self, path: Path) -> Iterator[None]:
@@ -293,11 +290,6 @@ class RunStore:
         rid = self._validate_run_id(run_id)
         path = self.workspaces_dir / rid / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def holdout_dir(self, run_id: str) -> Path:
-        path = self._writable_run_dir(run_id) / "holdout"
-        path.mkdir(parents=True, exist_ok=True)
         return path
 
     def masked_paths_for_agent(self) -> tuple[str, ...]:

@@ -20,12 +20,9 @@ from bpack.contracts import (
     load_contract,
     resolve_feature,
 )
-from bpack.corpus import CorpusError, load_corpus
-from bpack.coverage import CoverageReport, evaluate_coverage
+from bpack.corpus import CorpusError
 from bpack.frozen import SuiteError, load_suite, run_suite
 from bpack.protect import report as protection_report
-from bpack.reconcile import collect_implementation_operations
-from bpack.reconcile import reconcile as run_reconcile
 from bpack.runner import RunnerError, ensure_contract_built
 from bpack.test_adapter import mapped_test_behaviors, run_test_adapter, trace_verified_behaviors
 from bpack.validate import ValidationError, load_yaml, validate
@@ -54,7 +51,6 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheck, ...] = field(default_factory=tuple)
-    coverage_reports: tuple[CoverageReport, ...] = field(default_factory=tuple)
 
     @property
     def ok(self) -> bool:
@@ -64,17 +60,9 @@ class GateReport:
     def tests_passed(self) -> bool:
         test_checks = [
             c for c in self.checks
-            if c.name.startswith(("check:", "frozen:", "holdout:", "test-adapter:"))
+            if c.name.startswith(("check:", "frozen:", "test-adapter:"))
         ]
         return bool(test_checks) and all(c.ok for c in test_checks)
-
-    @property
-    def coverage_complete(self) -> bool:
-        if not self.ok:
-            return False
-        if not self.coverage_reports:
-            return True
-        return all(rep.coverage_complete for rep in self.coverage_reports)
 
     @property
     def exit_code(self) -> int:
@@ -88,7 +76,6 @@ class GateReport:
             "head": self.head,
             "ok": self.ok,
             "tests_passed": self.tests_passed,
-            "coverage_complete": self.coverage_complete,
             "exit_code": self.exit_code,
             "features": list(self.features),
             "summary": {
@@ -96,19 +83,16 @@ class GateReport:
                 "passed": passed,
                 "failed": len(self.checks) - passed,
             },
-            "coverage": {rep.feature: rep.to_dict() for rep in self.coverage_reports},
             "checks": [check.to_dict() for check in self.checks],
         }
 
     def to_markdown(self) -> str:
-        cov_label = "COMPLETE" if self.coverage_complete else "PARTIAL / INCOMPLETE"
         lines = [
             "# Gate report",
             "",
             f"- root: `{self.root}`",
             f"- status: {'PASS' if self.ok else 'FAIL'}",
             f"- tests passed: {'YES' if self.tests_passed else 'NO'}",
-            f"- business coverage: {cov_label}",
             f"- features: {', '.join(self.features) or '-'}",
             "",
             "| check | status | detail |",
@@ -158,16 +142,6 @@ def _export_git_tree(repo_root: Path, rev: str, dest: Path) -> None:
                     target.chmod(0o755)
 
 
-def _resolve_holdout_file(holdout_arg: Path, feature_id: str, total_features: int) -> Path | None:
-    if holdout_arg.is_file():
-        return holdout_arg if total_features == 1 else None
-    if holdout_arg.is_dir():
-        for candidate in (holdout_arg / f"{feature_id}.jsonl", holdout_arg / "holdout.jsonl"):
-            if candidate.is_file():
-                return candidate
-    return None
-
-
 def _run_gate_on_root(
     git_root: Path,
     exec_root: Path,
@@ -176,7 +150,6 @@ def _run_gate_on_root(
     head: str | None = None,
     allow_inline_chg: bool = False,
     features: Sequence[str] = (),
-    holdout: str | Path | None = None,
 ) -> GateReport:
     if not (exec_root / "specs").is_dir():
         raise ValueError(f"{exec_root}: no specs/ directory")
@@ -226,17 +199,8 @@ def _run_gate_on_root(
 
     default_ledger = exec_root / "ledger/known-deviations.yaml"
     known_path = default_ledger if default_ledger.is_file() else None
-    holdout_path_arg = Path(holdout).expanduser().resolve() if holdout else None
-    if holdout_path_arg is not None and not holdout_path_arg.exists():
-        checks.append(GateCheck(
-            name="holdout",
-            ok=False,
-            detail=f"holdout path not found: {holdout_path_arg}",
-            errors=("missing required holdout corpus",),
-        ))
 
     verified_features: list[str] = []
-    coverage_reports: list[CoverageReport] = []
     for fdir in target_dirs:
         feature_id = fdir.name
         contract = load_contract(exec_root, fdir)
@@ -307,7 +271,6 @@ def _run_gate_on_root(
             continue
 
         runner_cfg = contract.runner_config()
-        outcome = None
         try:
             outcome = evaluate_check(
                 boundary,
@@ -339,68 +302,6 @@ def _run_gate_on_root(
             ComparatorError, DeviationError, RunnerError, OSError, ValueError,
         ) as exc:
             checks.append(GateCheck(name=f"check:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
-
-        try:
-            traces = (
-                outcome.all_traces
-                if outcome is not None
-                else load_corpus(
-                    contract.corpus_path,  # type: ignore[arg-type]
-                    boundary=boundary,
-                    pack=pack,
-                    check_paths=True,
-                    root=run_root,
-                )
-            )
-            actual_commands = collect_implementation_operations(
-                source_path,
-                boundary,
-                interpreter=contract.interpreter,
-                runner_config=runner_cfg or None,
-                declared_cli_commands=contract.implementation_commands,
-                declared_routes=contract.implementation_routes,
-                declared_topics=contract.implementation_topics,
-                workspace_root=exec_root,
-                run_root=run_root,
-            )
-            rec = run_reconcile(
-                boundary,
-                pack,
-                traces,
-                actual_commands=actual_commands,
-                runner_config=runner_cfg or None,
-            )
-            checks.append(GateCheck(
-                name=f"reconcile:{feature_id}",
-                ok=rec.ok(),
-                detail=f"{len(traces)} trace(s), {len(rec.errors)} error(s), {len(rec.warnings)} warning(s)",
-                errors=tuple(rec.errors),
-            ))
-        except (CorpusError, ValueError, OSError) as exc:
-            checks.append(GateCheck(name=f"reconcile:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
-
-        try:
-            cov_rep = evaluate_coverage(
-                exec_root,
-                feature_id=feature_id,
-                allow_protocol_slice=bool(features),
-            )
-            coverage_reports.append(cov_rep)
-            cov_sum = cov_rep.to_dict()["summary"]
-            cov_detail = (
-                f"{cov_rep.status_label}: "
-                f"{cov_sum['business_operations_covered']}/{cov_sum['business_operations_discovered']} business op(s), "
-                f"{cov_sum['business_operations_excluded']} excluded, "
-                f"{cov_sum['business_operations_missing']} missing"
-            )
-            checks.append(GateCheck(
-                name=f"coverage:{feature_id}",
-                ok=cov_rep.gate_ok,
-                detail=cov_detail,
-                errors=cov_rep.errors,
-            ))
-        except (ValueError, OSError) as exc:
-            checks.append(GateCheck(name=f"coverage:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
 
         suite_path = contract.suite_path(exec_root)
         suite_label = contract.suite_name or feature_id
@@ -452,59 +353,12 @@ def _run_gate_on_root(
                 errors=tuple(combined_ta_errs),
             ))
 
-        if holdout_path_arg is not None and holdout_path_arg.exists():
-            h_file = _resolve_holdout_file(holdout_path_arg, feature_id, len(target_dirs))
-            if h_file is None:
-                checks.append(GateCheck(
-                    name=f"holdout:{feature_id}",
-                    ok=False,
-                    detail=f"holdout corpus not found for {feature_id}",
-                    errors=(f"{feature_id}: missing holdout corpus",),
-                ))
-            else:
-                try:
-                    h_outcome = evaluate_check(
-                        boundary,
-                        pack,
-                        h_file,
-                        source=source_path,
-                        interpreter=contract.interpreter,
-                        runner_config=runner_cfg or None,
-                        root=run_root,
-                        subset=True,
-                    )
-                    h_summary = h_outcome.report.summary()
-                    # Zero-leakage redaction: only report behavior ID and comparator path.
-                    redacted_errors = tuple(
-                        f"{res.behavior}: {res.klass} "
-                        f"({', '.join(d.path for d in res.differences) or 'violation'})"
-                        for res in h_outcome.report.results
-                        if res.klass != "clean"
-                    )
-                    checks.append(GateCheck(
-                        name=f"holdout:{feature_id}",
-                        ok=h_outcome.report.exit_code == 0,
-                        detail=f"{h_summary['clean']}/{len(h_outcome.traces)} holdout trace(s) clean",
-                        errors=redacted_errors,
-                    ))
-                except (
-                    ValidationError, CorpusError, ChangeError, ClassificationError,
-                    ComparatorError, DeviationError, RunnerError, OSError, ValueError,
-                ) as exc:
-                    checks.append(GateCheck(
-                        name=f"holdout:{feature_id}",
-                        ok=False,
-                        detail=f"holdout execution failed ({type(exc).__name__})",
-                        errors=(f"{feature_id}: holdout error ({type(exc).__name__})",),
-                    ))
-
     return GateReport(
         root=str(git_root),
         base=base,
         head=head if (base or head) else None,
         features=tuple(verified_features),
         checks=tuple(checks),
-        coverage_reports=tuple(coverage_reports),
     )
 
 
@@ -515,7 +369,6 @@ def run_gate(
     head: str | None = None,
     allow_inline_chg: bool = False,
     features: Sequence[str] = (),
-    holdout: str | Path | None = None,
     checkout_head: bool | None = None,
 ) -> GateReport:
     project_root = Path(root).expanduser().resolve()
@@ -532,7 +385,6 @@ def run_gate(
                 head=target_rev,
                 allow_inline_chg=allow_inline_chg,
                 features=features,
-                holdout=holdout,
             )
     return _run_gate_on_root(
         project_root,
@@ -541,5 +393,4 @@ def run_gate(
         head=head,
         allow_inline_chg=allow_inline_chg,
         features=features,
-        holdout=holdout,
     )

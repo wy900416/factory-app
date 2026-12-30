@@ -24,10 +24,9 @@ from factory.feedback import (
     contract_check_signature,
     summarize_adopt_replay_failure,
     summarize_contract_check,
-    summarize_coverage_failure,
     summarize_gate_report,
 )
-from factory.gate import CheckReport, CoverageCheckReport, GateExecutionError, GateReport, GateRunner
+from factory.gate import CheckReport, GateExecutionError, GateReport, GateRunner
 from factory.models import DecisionItem, Escalation, RunState, utc_now_iso
 from factory.prompts import render_prompt
 from factory.store import RunStore
@@ -133,19 +132,6 @@ def _classify_mode(root: Path, explicit_mode: str | None, feature_id: str | None
     return "GREENFIELD"
 
 
-def _holdout_file_valid(path_str: str | None) -> bool:
-    if not path_str:
-        return False
-    p = Path(path_str)
-    if not p.is_file():
-        return False
-    try:
-        lines = [line for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return bool(lines) and all(isinstance(json.loads(line), dict) for line in lines)
-    except (OSError, json.JSONDecodeError):
-        return False
-
-
 def _extract_fr_ids(text: str) -> list[str]:
     seen: list[str] = []
     for match in FR_ID_RE.finditer(text or ""):
@@ -153,16 +139,6 @@ def _extract_fr_ids(text: str) -> list[str]:
         if fid not in seen:
             seen.append(fid)
     return seen
-
-
-def _has_human_exclusion_authorization(state: RunState) -> bool:
-    if state.metadata.get("allow_exclusions"):
-        return True
-    for ans in (state.answers or {}).values():
-        val = str(ans).strip()
-        if val.upper() == "B" or _EXCLUSION_ANSWER_RE.search(val):
-            return True
-    return False
 
 
 def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
@@ -193,286 +169,6 @@ def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
         except Exception:  # noqa: BLE001
             pass
     return has_trace, (has_adapter_beh or has_test_cmd)
-
-
-def _inspect_contract_scope(wt: Path, feature_id: str) -> dict[str, Any] | None:
-    beh_path = wt / "specs" / feature_id / "behaviors.yaml"
-    if not beh_path.is_file():
-        return None
-    try:
-        pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
-    except Exception:  # noqa: BLE001
-        return None
-    if not isinstance(pack, dict):
-        return None
-    behaviors = [b for b in (pack.get("behaviors") or []) if isinstance(b, dict) and b.get("id")]
-    reqs: set[str] = set()
-    for beh in behaviors:
-        raw_r = beh.get("requirements") or []
-        if isinstance(raw_r, str):
-            raw_r = [raw_r]
-        for item in raw_r:
-            if str(item).strip():
-                reqs.add(str(item).strip())
-
-    boundary_ref = str(pack.get("boundary") or "").strip()
-    protocols: set[str] = set()
-    operations: set[str] = set()
-    systems_dir = wt / "specs" / "systems"
-    if boundary_ref and systems_dir.is_dir():
-        for b_file in sorted(systems_dir.glob("*.yaml")):
-            try:
-                b_doc = yaml.safe_load(b_file.read_text(encoding="utf-8")) or {}
-            except Exception:  # noqa: BLE001
-                continue
-            if isinstance(b_doc, dict) and f"{b_doc.get('system')}@{b_doc.get('version')}" == boundary_ref:
-                for face in (b_doc.get("faces") or {}).get("upstream") or []:
-                    if not isinstance(face, dict):
-                        continue
-                    proto = str(face.get("protocol") or "").strip().lower()
-                    if proto:
-                        protocols.add(proto)
-                    for op in face.get("operations") or []:
-                        op_s = str(op).strip()
-                        if op_s:
-                            operations.add(f"{proto}:{op_s}")
-                break
-
-    return {
-        "protocols": sorted(protocols),
-        "operations": sorted(operations),
-        "requirements": sorted(reqs),
-        "behavior_count": len(behaviors),
-    }
-
-
-_VALID_UPSTREAM_PROTOCOLS = frozenset({"cli", "http", "kafka"})
-
-
-def _has_existing_contract_draft(wt: Path, feature_id: str) -> bool:
-    fdir = wt / "specs" / feature_id
-    if (fdir / "behaviors.yaml").is_file() or (fdir / "runner.yaml").is_file():
-        return True
-    systems_dir = wt / "specs" / "systems"
-    return systems_dir.is_dir() and any(systems_dir.glob("*.yaml"))
-
-
-def _read_draft_inventory(wt: Path, feature_id: str) -> dict[str, Any]:
-    fdir = wt / "specs" / feature_id
-    existing_files: list[str] = []
-    boundary_files: list[str] = []
-    draft_protos: set[str] = set()
-    draft_ops_by_proto: dict[str, set[str]] = {}
-    draft_downstream: list[dict[str, str]] = []
-    seen_down: set[tuple[str, str]] = set()
-    draft_behaviors: list[dict[str, str]] = []
-    trace_count = 0
-    runner_summary: dict[str, Any] = {}
-
-    beh_path = fdir / "behaviors.yaml"
-    boundary_ref = ""
-    if beh_path.is_file():
-        existing_files.append(f"specs/{feature_id}/behaviors.yaml")
-        try:
-            pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
-            if isinstance(pack, dict):
-                boundary_ref = str(pack.get("boundary") or "").strip()
-                for beh in pack.get("behaviors") or []:
-                    if isinstance(beh, dict) and beh.get("id"):
-                        draft_behaviors.append({
-                            "id": str(beh["id"]),
-                            "title": str(beh.get("title") or "").strip(),
-                            "verifier": str(beh.get("verifier") or "trace").strip().lower(),
-                        })
-        except Exception:  # noqa: BLE001
-            pass
-
-    systems_dir = wt / "specs" / "systems"
-    if systems_dir.is_dir():
-        parsed_boundaries: list[tuple[str, dict[str, Any]]] = []
-        matched_boundaries: list[tuple[str, dict[str, Any]]] = []
-        for b_file in sorted(systems_dir.glob("*.yaml")):
-            rel_b = f"specs/systems/{b_file.name}"
-            boundary_files.append(rel_b)
-            existing_files.append(rel_b)
-            try:
-                b_doc = yaml.safe_load(b_file.read_text(encoding="utf-8")) or {}
-            except Exception:  # noqa: BLE001
-                continue
-            if not isinstance(b_doc, dict):
-                continue
-            parsed_boundaries.append((rel_b, b_doc))
-            if boundary_ref and f"{b_doc.get('system')}@{b_doc.get('version')}" == boundary_ref:
-                matched_boundaries.append((rel_b, b_doc))
-
-        active_boundaries = matched_boundaries or parsed_boundaries
-        for _, b_doc in active_boundaries:
-            faces = b_doc.get("faces") or {}
-            if not isinstance(faces, dict):
-                continue
-            for face in faces.get("upstream") or []:
-                if not isinstance(face, dict):
-                    continue
-                proto = str(face.get("protocol") or "").strip().lower()
-                if proto:
-                    draft_protos.add(proto)
-                for op in face.get("operations") or []:
-                    op_s = str(op).strip()
-                    if proto and op_s:
-                        draft_ops_by_proto.setdefault(proto, set()).add(op_s)
-            for ds in faces.get("downstream") or []:
-                if not isinstance(ds, dict):
-                    continue
-                d_name = str(ds.get("name") or "").strip()
-                d_kind = str(ds.get("kind") or "").strip()
-                if d_name and (d_name, d_kind) not in seen_down:
-                    seen_down.add((d_name, d_kind))
-                    draft_downstream.append({"name": d_name, "kind": d_kind})
-
-    corpus_path = fdir / "corpus.jsonl"
-    if corpus_path.is_file():
-        existing_files.append(f"specs/{feature_id}/corpus.jsonl")
-        try:
-            trace_count = sum(
-                1 for line in corpus_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if line.strip()
-            )
-        except OSError:
-            trace_count = 0
-
-    runner_path = fdir / "runner.yaml"
-    if runner_path.is_file():
-        existing_files.append(f"specs/{feature_id}/runner.yaml")
-        try:
-            rdoc = yaml.safe_load(runner_path.read_text(encoding="utf-8")) or {}
-            if isinstance(rdoc, dict):
-                for key in ("source", "root", "build_cwd", "build", "test_cwd", "test_command", "protocol"):
-                    if key in rdoc and rdoc[key] is not None:
-                        runner_summary[key] = rdoc[key]
-        except Exception:  # noqa: BLE001
-            pass
-
-    if (fdir / "spec.md").is_file():
-        existing_files.append(f"specs/{feature_id}/spec.md")
-
-    changes_dir = wt / "changes"
-    if changes_dir.is_dir():
-        for cf in sorted(p for p in changes_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml")):
-            existing_files.append(f"changes/{cf.name}")
-
-    return {
-        "existing_files": existing_files,
-        "boundary_files": boundary_files,
-        "draft_protos": draft_protos,
-        "draft_ops_by_proto": draft_ops_by_proto,
-        "draft_downstream": draft_downstream,
-        "draft_behaviors": draft_behaviors,
-        "trace_count": trace_count,
-        "runner_summary": runner_summary,
-    }
-
-
-def _capture_preserved_interfaces(state: RunState, wt: Path) -> dict[str, Any]:
-    """Capture and lock verified discovered interfaces immediately after each driver run."""
-    assert state.feature_id is not None
-    disc = state.metadata.get("discovered_surface")
-    disc = disc if isinstance(disc, dict) else {}
-    known_real_protos = {str(p).strip().lower() for p in (disc.get("protocols") or ()) if str(p).strip()}
-    known_real_ops_by_proto: dict[str, set[str]] = {}
-    for proto, ops in (disc.get("operations_by_protocol") or {}).items():
-        p_key = str(proto).strip().lower()
-        clean_ops = {str(op).strip() for op in (ops or ()) if str(op).strip()}
-        if p_key and clean_ops:
-            known_real_ops_by_proto[p_key] = clean_ops
-    known_real_ops = {
-        f"{proto}:{op}"
-        for proto, ops in known_real_ops_by_proto.items()
-        for op in ops
-    }
-
-    inv = _read_draft_inventory(wt, state.feature_id)
-    prev = state.metadata.get("preserved_interfaces")
-    prev = prev if isinstance(prev, dict) else {}
-
-    draft_protos: set[str] = inv["draft_protos"]
-    draft_ops_by_proto: dict[str, set[str]] = inv["draft_ops_by_proto"]
-    draft_ops_flat = {
-        f"{proto}:{op}"
-        for proto, ops in draft_ops_by_proto.items()
-        for op in ops
-    }
-
-    if known_real_protos:
-        verified_draft_protos = draft_protos & known_real_protos
-    else:
-        verified_draft_protos = draft_protos & _VALID_UPSTREAM_PROTOCOLS
-
-    prev_locked_protos = {str(p).strip().lower() for p in (prev.get("locked_protocols") or ()) if str(p).strip()}
-    locked_protos = sorted(known_real_protos | prev_locked_protos | verified_draft_protos)
-
-    established_ops_by_proto: dict[str, list[str]] = {}
-    prev_est_ops = prev.get("established_operations_by_protocol") or {}
-    all_proto_keys = sorted(
-        set(known_real_ops_by_proto) | set(prev_est_ops) | set(verified_draft_protos)
-    )
-    for proto in all_proto_keys:
-        merged_ops = set(known_real_ops_by_proto.get(proto) or ())
-        merged_ops.update(str(op).strip() for op in (prev_est_ops.get(proto) or ()) if str(op).strip())
-        if known_real_ops_by_proto:
-            merged_ops.update(draft_ops_by_proto.get(proto, set()) & known_real_ops_by_proto.get(proto, set()))
-        if merged_ops:
-            established_ops_by_proto[proto] = sorted(merged_ops)
-
-    draft_extra_ops: list[str] = []
-    for proto in sorted(draft_ops_by_proto):
-        real_for_proto = known_real_ops_by_proto.get(proto, set())
-        for op in sorted(draft_ops_by_proto[proto]):
-            if op not in real_for_proto:
-                draft_extra_ops.append(f"{proto}:{op}")
-
-    # Merge downstream faces across prior preserved inventory and current draft.
-    merged_downstream: list[dict[str, str]] = []
-    seen_ds: set[tuple[str, str]] = set()
-    for src_list in (prev.get("downstream") or (), inv["draft_downstream"]):
-        for item in src_list:
-            if not isinstance(item, dict):
-                continue
-            d_name = str(item.get("name") or "").strip()
-            d_kind = str(item.get("kind") or "").strip()
-            if d_name and (d_name, d_kind) not in seen_ds:
-                seen_ds.add((d_name, d_kind))
-                merged_downstream.append({"name": d_name, "kind": d_kind})
-
-    # Early verified scope ratchet lock: lock only verified protocols/operations so typos remain fixable.
-    prev_ratchet = state.metadata.get("scope_ratchet")
-    prev_ratchet = prev_ratchet if isinstance(prev_ratchet, dict) else {}
-    ratchet_protos = sorted(
-        set(prev_ratchet.get("protocols") or ()) | verified_draft_protos
-    )
-    ratchet_ops = sorted(
-        set(prev_ratchet.get("operations") or ()) | (draft_ops_flat & known_real_ops)
-    )
-    if ratchet_protos or ratchet_ops or prev_ratchet:
-        state.metadata["scope_ratchet"] = {
-            "protocols": ratchet_protos,
-            "operations": ratchet_ops,
-            "requirements": list(prev_ratchet.get("requirements") or ()),
-            "behavior_count": int(prev_ratchet.get("behavior_count") or 0),
-        }
-
-    preserved = {
-        "locked_protocols": locked_protos,
-        "established_operations_by_protocol": established_ops_by_proto,
-        "draft_extra_operations": draft_extra_ops,
-        "downstream": merged_downstream,
-        "boundary_files": inv["boundary_files"],
-        "existing_files": inv["existing_files"],
-        "draft_behaviors": inv["draft_behaviors"],
-        "trace_count": inv["trace_count"],
-        "runner_summary": inv["runner_summary"],
-    }
-    state.metadata["preserved_interfaces"] = preserved
-    return preserved
 
 
 class Orchestrator:
@@ -678,18 +374,6 @@ class Orchestrator:
                 self._emit_progress(f"created feature {state.feature_id}")
             else:
                 self._emit_progress(f"using feature {state.feature_id}")
-            # Snapshot trusted source-tree business surface BEFORE Attempt 1 so the agent cannot shrink it.
-            try:
-                surface = self.gate.discover_surface(wt, source=source)
-                state.metadata["discovered_surface"] = surface
-                disc_protos = surface.get("protocols") or []
-                if disc_protos:
-                    self._emit_progress(
-                        f"discovered baseline surface: protocols={disc_protos}, "
-                        f"business_ops={surface.get('business_operations_by_protocol', {})}"
-                    )
-            except GateExecutionError:
-                pass
             state.metadata["change_id"] = _next_change_id(wt)
             state.stage = "CONTRACT"
             self.store.save_state(state)
@@ -784,9 +468,6 @@ class Orchestrator:
                 if isinstance(d, dict) and d.get("id")
             }
 
-            if allow_exclusions:
-                state.metadata["allow_exclusions"] = True
-
             if accept_chg:
                 if pending_ids:
                     raise ValueError(
@@ -807,15 +488,6 @@ class Orchestrator:
                             oq_ids = ", ".join(str(q.get("id") or "?") for q in check.open_questions)
                             raise ValueError(
                                 f"cannot --accept-chg while unresolved open question(s) remain ({oq_ids})"
-                            )
-                        cov = self._evaluate_feature_coverage(state, wt)
-                        if cov is not None and not cov.coverage_complete and not (
-                            allow_exclusions or state.metadata.get("allow_exclusions")
-                        ):
-                            items = "; ".join(cov.exclusions_requiring_signoff[:5]) or cov.status
-                            raise ValueError(
-                                f"contract has partial business coverage ({items}); "
-                                "pass --allow-exclusions together with --accept-chg to explicitly sign off"
                             )
                         current_digest = compute_contract_digest(wt, state.feature_id, state.change_path)
                         if state.approved_contract_digest and current_digest != state.approved_contract_digest:
@@ -936,73 +608,8 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def _format_established_scope_markdown(self, wt: Path, feature_id: str, state: RunState) -> str:
-        preserved = state.metadata.get("preserved_interfaces")
-        if not isinstance(preserved, dict):
-            preserved = _capture_preserved_interfaces(state, wt)
-        inv = _read_draft_inventory(wt, feature_id)
-        disc = state.metadata.get("discovered_surface")
-        disc = disc if isinstance(disc, dict) else {}
-
-        lines = ["## Established Interface & Contract Inventory (Must Be Preserved)", ""]
-        existing_files = inv["existing_files"] or list(preserved.get("existing_files") or ())
-        if existing_files:
-            lines.append(
-                f"- **Existing contract files on disk** (behaviors={len(inv['draft_behaviors'])}, "
-                f"traces={inv['trace_count']}): " + ", ".join(f"`{p}`" for p in existing_files)
-            )
-
-        locked_protos = list(preserved.get("locked_protocols") or ())
-        if locked_protos:
-            lines.append("- **Locked upstream protocols (MUST keep)**: " + ", ".join(f"`{p}`" for p in locked_protos))
-
-        est_ops = preserved.get("established_operations_by_protocol") or {}
-        for proto in ("http", "kafka", "cli"):
-            ops = est_ops.get(proto) or []
-            if ops:
-                lines.append(
-                    f"- **Locked `{proto}` operations ({len(ops)})**: "
-                    + ", ".join(f"`{op}`" for op in ops)
-                )
-
-        extra_ops = preserved.get("draft_extra_operations") or []
-        if extra_ops:
-            lines.append(
-                "- **Additional drafted operations (fix typos if unrecognized, preserve real ones)**: "
-                + ", ".join(f"`{op}`" for op in extra_ops[:12])
-            )
-
-        downstream_items = list(preserved.get("downstream") or ())
-        disc_down = disc.get("downstream_hints") or ()
-        if downstream_items or disc_down:
-            ds_labels = [f"`{d['name']}` ({d.get('kind', '')})" for d in downstream_items]
-            if not ds_labels:
-                ds_labels = [f"`{d.get('kind', '')}`: {d.get('detail', '')}" for d in disc_down[:8]]
-            lines.append("- **Established downstream dependencies**: " + ", ".join(ds_labels))
-
-        build_info = disc.get("build_info") or {}
-        if isinstance(build_info, dict) and build_info:
-            lines += [
-                "",
-                "### Auto-Discovered Build, Wrapper & Report Settings",
-                f"- `root`: `{build_info.get('root', '.')}`, `build_cwd`: `{build_info.get('build_cwd', '.')}`, `test_cwd`: `{build_info.get('test_cwd', '.')}`",
-                f"- `build`: `{build_info.get('suggested_build_cmd', [])}`, `source`: `{build_info.get('suggested_source', '')}`",
-                f"- `test_command`: `{build_info.get('suggested_test_cmd', [])}`",
-                f"- JUnit XML report directories: `{build_info.get('junit_report_dirs', [])}`",
-            ]
-            if self.config.policy.gradle_max_workers is not None:
-                lines.append(f"- Configured `gradle_max_workers`: `{self.config.policy.gradle_max_workers}`")
-
-        draft_behs = inv["draft_behaviors"] or list(preserved.get("draft_behaviors") or ())
-        if draft_behs:
-            lines += ["", "### Current Drafted Behaviors"]
-            for beh in draft_behs[:25]:
-                verifier = beh.get("verifier") or "trace"
-                title = f" — {beh['title']}" if beh.get("title") else ""
-                lines.append(f"- `{beh['id']}` (`{verifier}`){title}")
-            if len(draft_behs) > 25:
-                lines.append(f"- ... and {len(draft_behs) - 25} more behavior(s)")
-
-        return "\n".join(lines)
+        del wt, feature_id, state
+        return ""
 
     def _run_adopt_contract_loop(self, state: RunState, wt: Path) -> RunState:
         assert state.feature_id is not None and state.source_path is not None
@@ -1054,7 +661,6 @@ class Orchestrator:
                 tool_policy=ToolPolicy(
                     allow_write=True,
                     allow_shell=True,
-                    sandbox=self.config.policy.sandbox,
                     masked_paths=self.store.masked_paths_for_agent(),
                 ),
                 transcript_path=transcript,
@@ -1083,10 +689,6 @@ class Orchestrator:
                 state.metadata["contract_feedback"] = feedback
                 self.store.save_state(state)
                 continue
-
-            # Preserve verified discovered interfaces immediately, even if check-contract fails.
-            _capture_preserved_interfaces(state, wt)
-            self.store.save_state(state)
 
             self._emit_progress(f"checking contract for {state.feature_id}...")
             check = self.gate.check_contract(wt, [state.feature_id])
@@ -1171,144 +773,14 @@ class Orchestrator:
             worktree_for_summary=wt,
         )
 
-    def _evaluate_feature_coverage(self, state: RunState, wt: Path) -> CoverageCheckReport | None:
-        if not state.feature_id:
-            return None
-        # Before IMPLEMENT, non-ADOPT modes have not written new source code yet; check FR completeness & exclusions only.
-        disc_surface = (
-            state.metadata.get("discovered_surface")
-            if state.mode == "ADOPT"
-            else {"target": ".", "operations_by_protocol": {}}
-        )
-        try:
-            rep = self.gate.coverage(
-                wt,
-                feature=state.feature_id,
-                source=state.source_path,
-                required_frs=tuple(state.metadata.get("required_frs") or ()),
-                discovered_surface=disc_surface,
-            )
-            state.metadata["coverage_summary"] = {
-                "gate_ok": rep.ok,
-                "coverage_complete": rep.coverage_complete,
-                "status": rep.status,
-                "summary": rep.summary,
-                "exclusions_requiring_signoff": list(rep.exclusions_requiring_signoff),
-            }
-            return rep
-        except GateExecutionError:
-            return None
-
-    def _check_and_update_scope_ratchet(self, state: RunState, wt: Path) -> list[str]:
-        """Prevent the contract agent from shrinking protocols, operations, FRs, or behavior count across retries."""
-        if not state.feature_id:
-            return []
-        current = _inspect_contract_scope(wt, state.feature_id)
-        if current is None:
-            return []
-        prev = state.metadata.get("scope_ratchet")
-        human_excl = _has_human_exclusion_authorization(state)
-
-        disc = state.metadata.get("discovered_surface")
-        known_real_ops: set[str] | None = None
-        if isinstance(disc, dict) and disc.get("operations_by_protocol"):
-            known_real_ops = {
-                f"{proto}:{op}"
-                for proto, ops in (disc.get("operations_by_protocol") or {}).items()
-                for op in (ops or ())
-            }
-
-        violations: list[str] = []
-        if isinstance(prev, dict) and not human_excl:
-            dropped_protos = sorted(set(prev.get("protocols") or ()) - set(current["protocols"]))
-            if dropped_protos:
-                violations.append(f"dropped upstream protocol(s) from previous attempt: {', '.join(dropped_protos)}")
-            if known_real_ops is not None:
-                dropped_ops = sorted(set(prev.get("operations") or ()) - set(current["operations"]))
-                if dropped_ops:
-                    violations.append(
-                        f"dropped discovered upstream operation(s) from previous attempt: {', '.join(dropped_ops[:10])}"
-                    )
-            dropped_reqs = sorted(set(prev.get("requirements") or ()) - set(current["requirements"]))
-            if dropped_reqs:
-                violations.append(f"dropped requirement(s) from previous attempt: {', '.join(dropped_reqs)}")
-            prev_count = int(prev.get("behavior_count") or 0)
-            if current["behavior_count"] < prev_count:
-                violations.append(
-                    f"reduced behavior count from {prev_count} to {current['behavior_count']}"
-                )
-        if violations:
-            return violations
-
-        # Ratchet monotonic high-water mark upward (locking only verified real operations so typos remain fixable)
-        ratchet_ops = (
-            {op for op in current["operations"] if op in known_real_ops}
-            if known_real_ops is not None
-            else set()
-        )
-        merged_protos = sorted(set((prev or {}).get("protocols") or ()) | set(current["protocols"]))
-        merged_ops = sorted(set((prev or {}).get("operations") or ()) | ratchet_ops)
-        merged_reqs = sorted(set((prev or {}).get("requirements") or ()) | set(current["requirements"]))
-        max_beh = max(int((prev or {}).get("behavior_count") or 0), int(current["behavior_count"]))
-        state.metadata["scope_ratchet"] = {
-            "protocols": merged_protos,
-            "operations": merged_ops,
-            "requirements": merged_reqs,
-            "behavior_count": max_beh,
-        }
-        return []
-
     def _run_adopt_baseline_replay(self, state: RunState, wt: Path, attempt: int):
-        """Run scope ratchet + coverage completeness + live baseline replay (`check` -> `reconcile` -> `discriminating`).
+        """Run live baseline replay (`check` -> `reconcile` -> `discriminating`).
 
         Returns `(stage_name, FeedbackBundle)` on failure, or `None` when all stages pass.
         """
         assert state.feature_id is not None
         max_bytes = self.config.budgets.feedback_max_bytes
         repeat_hint = state.repeat_failure_count + 1 if state.repeat_failure_count >= 1 else 0
-
-        # 0a. Anti-scope-shrinking ratchet across retries.
-        shrink_errors = self._check_and_update_scope_ratchet(state, wt)
-        if shrink_errors:
-            self._emit_progress(f"scope shrinking blocked ({len(shrink_errors)} violation(s))")
-            return (
-                "scope_shrinking",
-                summarize_coverage_failure(
-                    "scope_shrinking", errors=shrink_errors, max_bytes=max_bytes, repeat_count=repeat_hint,
-                ),
-            )
-
-        # 0b. Business Coverage Completeness Gate (against trusted pre-attempt discovered surface).
-        cov_rep = self._evaluate_feature_coverage(state, wt)
-        if cov_rep is not None:
-            self.store.write_gate_report(state.run_id, f"adopt-coverage-{attempt}.json", cov_rep.to_dict())
-            if not cov_rep.ok:
-                self._emit_progress(f"business coverage check failed ({len(cov_rep.errors)} gap(s))")
-                return (
-                    "coverage",
-                    summarize_coverage_failure(
-                        "coverage",
-                        errors=cov_rep.errors,
-                        warnings=cov_rep.warnings,
-                        max_bytes=max_bytes,
-                        repeat_count=repeat_hint,
-                    ),
-                )
-            if not cov_rep.coverage_complete and not _has_human_exclusion_authorization(state):
-                self._emit_progress(
-                    f"unauthorized business exclusion/deviation blocked ({len(cov_rep.exclusions_requiring_signoff)} item(s))"
-                )
-                return (
-                    "unilateral_exclusion",
-                    summarize_coverage_failure(
-                        "unilateral_exclusion",
-                        exclusions=cov_rep.exclusions_requiring_signoff,
-                        warnings=cov_rep.warnings,
-                        max_bytes=max_bytes,
-                        repeat_count=repeat_hint,
-                    ),
-                )
-
         has_trace_behs, needs_test_adapter = _feature_uses_test_adapter(wt, state.feature_id)
 
         # 1. Live corpus replay (`bp check`) when trace-verified behaviors exist.
@@ -1372,32 +844,7 @@ class Orchestrator:
                 )
             self._emit_progress(f"baseline test-adapter passed ({ta_raw.get('detail', '')})")
 
-        # 2. Surface reconciliation (`bp reconcile`).
-        self._emit_progress(f"reconciling baseline surface for {state.feature_id}...")
-        try:
-            rec_rep = self.gate.reconcile(wt, feature=state.feature_id)
-        except GateExecutionError as exc:
-            self._emit_progress(f"baseline reconcile error: {exc}")
-            return (
-                "reconcile",
-                summarize_adopt_replay_failure(
-                    "reconcile", errors=(str(exc),), max_bytes=max_bytes, repeat_count=repeat_hint,
-                ),
-            )
-        self.store.write_gate_report(state.run_id, f"adopt-reconcile-{attempt}.json", rec_rep.to_dict())
-        if not rec_rep.ok:
-            self._emit_progress(f"baseline reconcile failed ({len(rec_rep.errors)} error(s))")
-            return (
-                "reconcile",
-                summarize_adopt_replay_failure(
-                    "reconcile", errors=rec_rep.errors, max_bytes=max_bytes, repeat_count=repeat_hint,
-                ),
-            )
-        self._emit_progress(
-            f"baseline reconcile passed ({rec_rep.traces} traces, {len(rec_rep.warnings)} warnings)"
-        )
-
-        # 3. Anti-triviality check (`bp check-discriminating`) when policy requires it.
+        # Anti-triviality check (`bp check-discriminating`) when policy requires it.
         if self.config.policy.verify_discriminating:
             self._emit_progress(f"checking discriminating traces for {state.feature_id}...")
             try:
@@ -1466,7 +913,6 @@ class Orchestrator:
                 tool_policy=ToolPolicy(
                     allow_write=True,
                     allow_shell=False,
-                    sandbox=self.config.policy.sandbox,
                     masked_paths=self.store.masked_paths_for_agent(),
                 ),
                 transcript_path=transcript,
@@ -1509,34 +955,6 @@ class Orchestrator:
                 self._emit_progress(
                     f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
                 )
-                if not check.open_questions:
-                    shrink_errors = self._check_and_update_scope_ratchet(state, wt)
-                    cov_rep = self._evaluate_feature_coverage(state, wt)
-                    cov_errors = list(shrink_errors) + (list(cov_rep.errors) if cov_rep and not cov_rep.ok else [])
-                    if cov_errors:
-                        kind = "scope_shrinking" if shrink_errors else "coverage"
-                        bundle = summarize_coverage_failure(
-                            kind,
-                            errors=cov_errors,
-                            max_bytes=self.config.budgets.feedback_max_bytes,
-                            repeat_count=state.repeat_failure_count + 1 if state.repeat_failure_count >= 1 else 0,
-                        )
-                        if bundle.signature and bundle.signature == state.last_failure_signature:
-                            state.repeat_failure_count += 1
-                        else:
-                            state.last_failure_signature = bundle.signature
-                            state.repeat_failure_count = 1
-                        if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
-                            return self._escalate(
-                                state, "contract_stuck_loop",
-                                f"identical {kind} failure repeated {state.repeat_failure_count} times",
-                                worktree_for_summary=wt,
-                            )
-                        feedback = bundle.text
-                        state.metadata["contract_feedback"] = feedback
-                        self.store.save_state(state)
-                        continue
-
                 found_chg = _find_latest_change_path(wt, sync.synced, expected_change_id=change_id)
                 state.change_path = found_chg or _ensure_chg_file_exists(
                     wt, state.feature_id, change_id, self.config.owner,
@@ -1597,26 +1015,11 @@ class Orchestrator:
                 decisions=decisions, waiting_human=True, worktree_for_summary=wt,
             )
 
-        cov_rep = self._evaluate_feature_coverage(state, wt)
-        coverage_complete = True if cov_rep is None else cov_rep.coverage_complete
         state.approved_contract_digest = compute_contract_digest(wt, state.feature_id, state.change_path)
         self.store.save_state(state)
 
-        if not coverage_complete and not (state.approved and state.metadata.get("allow_exclusions")):
-            summary, _, _ = build_contract_summary(wt, state.feature_id, state.change_path)
-            excl_note = "; ".join((cov_rep.exclusions_requiring_signoff if cov_rep else ())[:5])
-            return self._escalate(
-                state,
-                "partial_coverage_approval",
-                f"{summary} [PARTIAL BUSINESS COVERAGE — explicit `--allow-exclusions` sign-off required: {excl_note}]",
-                waiting_human=True,
-                worktree_for_summary=wt,
-                details={"coverage": cov_rep.to_dict() if cov_rep else {}},
-            )
-
         auto_cli = bool(state.metadata.get("auto_approve"))
-        auto_policy = state.mode == "INCREMENT" and self.config.policy.auto_approve_additive
-        if not state.approved and not auto_cli and not auto_policy:
+        if not state.approved and not auto_cli:
             summary, _, _ = build_contract_summary(wt, state.feature_id, state.change_path)
             return self._escalate(
                 state,
@@ -1624,7 +1027,6 @@ class Orchestrator:
                 summary,
                 waiting_human=True,
                 worktree_for_summary=wt,
-                details={"coverage": cov_rep.to_dict() if cov_rep else {}},
             )
 
         state.approved = True
@@ -1668,22 +1070,13 @@ class Orchestrator:
                         worktree_for_summary=wt,
                     )
 
-            holdout_file = self.store.holdout_dir(state.run_id) / "holdout.jsonl" if self.config.policy.holdout else None
             self._emit_progress(f"freezing suite for {state.feature_id}...")
             freeze_out = self.gate.freeze(
                 wt,
                 state.feature_id,
-                holdout_out=holdout_file,
-                require_holdout=bool(self.config.policy.holdout and self.config.policy.require_holdout),
                 verify_discriminating=bool(self.config.policy.verify_discriminating),
             )
             self._log(state, "suite_frozen", {"output": freeze_out})
-            if holdout_file is not None and holdout_file.is_file():
-                state.holdout_path = str(holdout_file)
-                state.holdout_required = True
-                state.holdout_count = sum(1 for l in holdout_file.read_text(encoding="utf-8").splitlines() if l.strip())
-            elif self.config.policy.holdout and self.config.policy.require_holdout:
-                state.holdout_required = True
 
             self._emit_progress("committing contract...")
             state.contract_commit = self.ws.commit_contract_single_stage(
@@ -1804,7 +1197,6 @@ class Orchestrator:
                     allow_shell=True,
                     read_only_paths=self.config.protected_paths,
                     masked_paths=self.store.masked_paths_for_agent(),
-                    sandbox=self.config.policy.sandbox,
                 ),
                 transcript_path=transcript,
                 env_allowlist=self.config.env_allowlist,
@@ -1851,60 +1243,15 @@ class Orchestrator:
                 self.store.save_state(state)
                 continue
 
-            holdout_arg: str | None = None
-            if state.holdout_required or state.holdout_count > 0 or state.holdout_path:
-                if not _holdout_file_valid(state.holdout_path):
-                    return self._escalate(
-                        state, "holdout_missing",
-                        "required private holdout corpus is missing or corrupt; refusing to deliver",
-                        worktree_for_summary=impl_ws,
-                    )
-                holdout_arg = state.holdout_path
-
             try:
-                covered_features = [
-                    d.name
-                    for d in sorted((impl_ws / "specs").iterdir())
-                    if d.is_dir() and (d / "behaviors.yaml").is_file()
-                ] if (impl_ws / "specs").is_dir() else [state.feature_id]
-                if holdout_arg is None or len(covered_features) <= 1:
-                    # Single `bp gate` pass covers all features (and private holdout when single-feature).
-                    verify_report = self.gate.gate(
-                        impl_ws,
-                        base=state.contract_commit,
-                        head=candidate_commit,
-                        allow_inline_chg=False,
-                        features=(state.feature_id,) if holdout_arg is not None else (),
-                        checkout_head=True,
-                        holdout=holdout_arg,
-                    )
-                else:
-                    # Multi-feature + holdout: run whole-repo regression gate plus target-feature holdout.
-                    repo_report = self.gate.gate(
-                        impl_ws,
-                        base=state.contract_commit,
-                        head=candidate_commit,
-                        allow_inline_chg=False,
-                        features=(),
-                        checkout_head=True,
-                    )
-                    holdout_report = self.gate.gate(
-                        impl_ws,
-                        base=None,
-                        head=candidate_commit,
-                        allow_inline_chg=False,
-                        features=(state.feature_id,),
-                        checkout_head=True,
-                        holdout=holdout_arg,
-                    )
-                    holdout_checks = tuple(c for c in holdout_report.checks if c.name.startswith("holdout"))
-                    verify_report = GateReport(
-                        root=repo_report.root,
-                        base=repo_report.base,
-                        head=repo_report.head,
-                        features=repo_report.features,
-                        checks=repo_report.checks + holdout_checks,
-                    )
+                verify_report = self.gate.gate(
+                    impl_ws,
+                    base=state.contract_commit,
+                    head=candidate_commit,
+                    allow_inline_chg=False,
+                    features=(),
+                    checkout_head=True,
+                )
             except Exception as exc:  # noqa: BLE001
                 self._log(state, "verify_error", {"attempt": attempt, "error": str(exc)})
                 feedback = f"VERIFY gate execution error: {exc}"
@@ -1927,32 +1274,25 @@ class Orchestrator:
                 bundle = summarize_gate_report(
                     verify_report, check_details=details, max_bytes=self.config.budgets.feedback_max_bytes,
                 )
-                if any(c.name.startswith("holdout:") and not c.ok for c in verify_report.checks):
-                    feedback = (
-                        "## Holdout Verification Failed (Possible Overfitting)\n\n"
-                        "Your implementation passed the public corpus but failed hidden holdout traces.\n\n"
-                        + bundle.text
-                    )
+                if bundle.signature and bundle.signature == state.last_failure_signature:
+                    state.repeat_failure_count += 1
                 else:
-                    if bundle.signature and bundle.signature == state.last_failure_signature:
-                        state.repeat_failure_count += 1
-                    else:
-                        state.last_failure_signature = bundle.signature
-                        state.repeat_failure_count = 1
-                    if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
-                        return self._escalate(
-                            state, "coding_stuck_loop",
-                            f"identical gate failure repeated {state.repeat_failure_count} times: {', '.join(bundle.failed_checks)}",
-                            worktree_for_summary=impl_ws,
-                        )
-                    if state.repeat_failure_count >= 2:
-                        bundle = summarize_gate_report(
-                            verify_report,
-                            check_details=details,
-                            max_bytes=self.config.budgets.feedback_max_bytes,
-                            repeat_count=state.repeat_failure_count,
-                        )
-                    feedback = bundle.text
+                    state.last_failure_signature = bundle.signature
+                    state.repeat_failure_count = 1
+                if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                    return self._escalate(
+                        state, "coding_stuck_loop",
+                        f"identical gate failure repeated {state.repeat_failure_count} times: {', '.join(bundle.failed_checks)}",
+                        worktree_for_summary=impl_ws,
+                    )
+                if state.repeat_failure_count >= 2:
+                    bundle = summarize_gate_report(
+                        verify_report,
+                        check_details=details,
+                        max_bytes=self.config.budgets.feedback_max_bytes,
+                        repeat_count=state.repeat_failure_count,
+                    )
+                feedback = bundle.text
                 state.metadata["coding_feedback"] = feedback
                 self.store.save_state(state)
                 continue

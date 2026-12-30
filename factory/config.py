@@ -31,7 +31,6 @@ DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
 )
 
 DELIVER_MODES = ("pr", "branch", "local-commit")
-SANDBOX_MODES = ("none", "bwrap")
 
 
 class ConfigError(ValueError):
@@ -90,12 +89,8 @@ class BudgetsConfig:
 
 @dataclass(frozen=True)
 class PolicyConfig:
-    auto_approve_additive: bool = False
-    sandbox: str = "none"
     protected_extra: tuple[str, ...] = ()
     env_allowlist: tuple[str, ...] = ()
-    holdout: bool = False
-    require_holdout: bool = False
     verify_discriminating: bool = True
     gradle_max_workers: int | None = None
     gradle_no_daemon: bool = False
@@ -103,12 +98,8 @@ class PolicyConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "auto_approve_additive": self.auto_approve_additive,
-            "sandbox": self.sandbox,
             "protected_extra": list(self.protected_extra),
             "env_allowlist": list(self.env_allowlist),
-            "holdout": self.holdout,
-            "require_holdout": self.require_holdout,
             "verify_discriminating": self.verify_discriminating,
             "gradle_max_workers": self.gradle_max_workers,
             "gradle_no_daemon": self.gradle_no_daemon,
@@ -204,12 +195,6 @@ def _parse_policy(raw: Any) -> PolicyConfig:
         return PolicyConfig()
     if not isinstance(raw, dict):
         raise ConfigError("policy: must be a mapping")
-    auto_approve = raw.get("auto_approve_additive", False)
-    if not isinstance(auto_approve, bool):
-        raise ConfigError("policy.auto_approve_additive: must be a boolean")
-    sandbox = raw.get("sandbox", "none")
-    if sandbox not in SANDBOX_MODES:
-        raise ConfigError(f"policy.sandbox: must be one of {SANDBOX_MODES}, got {sandbox!r}")
     extra_raw = raw.get("protected_extra") or []
     if not isinstance(extra_raw, list):
         raise ConfigError("policy.protected_extra: must be a list of relative paths")
@@ -217,12 +202,6 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     env_raw = raw.get("env_allowlist") or []
     if not isinstance(env_raw, list) or not all(isinstance(i, str) and i.strip() for i in env_raw):
         raise ConfigError("policy.env_allowlist: must be a list of variable names")
-    holdout = raw.get("holdout", False)
-    if not isinstance(holdout, bool):
-        raise ConfigError("policy.holdout: must be a boolean")
-    require_holdout = raw.get("require_holdout", False)
-    if not isinstance(require_holdout, bool):
-        raise ConfigError("policy.require_holdout: must be a boolean")
     verify_disc = raw.get("verify_discriminating", True)
     if not isinstance(verify_disc, bool):
         raise ConfigError("policy.verify_discriminating: must be a boolean")
@@ -242,12 +221,8 @@ def _parse_policy(raw: Any) -> PolicyConfig:
                 f"policy.runner_max_workers: expected integer >= 1 or null, got {runner_max_workers!r}"
             )
     return PolicyConfig(
-        auto_approve_additive=auto_approve,
-        sandbox=sandbox,
         protected_extra=protected_extra,
         env_allowlist=tuple(item.strip() for item in env_raw),
-        holdout=holdout,
-        require_holdout=require_holdout,
         verify_discriminating=verify_disc,
         gradle_max_workers=gradle_max_workers,
         gradle_no_daemon=gradle_no_daemon,
@@ -370,12 +345,8 @@ def init_config_file(
             "stuck_repeat_limit": 3,
         },
         "policy": {
-            "auto_approve_additive": False,
-            "sandbox": "none",
             "protected_extra": [],
             "env_allowlist": [],
-            "holdout": False,
-            "require_holdout": False,
             "verify_discriminating": True,
             "gradle_max_workers": None,
             "gradle_no_daemon": False,

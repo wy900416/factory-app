@@ -1,4 +1,4 @@
-"""Frozen behavior suites: model, generation, holdout stripping, execution, and change audit."""
+"""Frozen behavior suites: model, generation, execution, and change audit."""
 
 from __future__ import annotations
 
@@ -12,8 +12,6 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-
-import yaml
 
 from bpack.classify import Change
 from bpack.compare import Difference, behavior_comparators_map, compare
@@ -328,147 +326,6 @@ def capture_fixtures(traces, root: str | Path, out_dir: str | Path) -> dict[str,
     marker.write_text("", encoding="utf-8", newline="\n")
     requires[ROOT_MARKER] = sha256_file(marker)
     return requires
-
-
-def strip_holdout_traces(
-    feature_dir: str | Path,
-    holdout_out: str | Path | None = None,
-    *,
-    require_holdout: bool = False,
-) -> dict:
-    """Strip holdout traces out of public corpus.jsonl / behaviors.yaml / holdout.jsonl."""
-    fdir = Path(feature_dir).resolve()
-    corpus_path = fdir / "corpus.jsonl"
-    behaviors_path = fdir / "behaviors.yaml"
-    separate_holdout = fdir / "holdout.jsonl"
-
-    holdout_rows: list[dict] = []
-    public_lines: list[str] = []
-    holdout_ids: set[str] = set()
-    holdout_by_behavior: dict[str, int] = {}
-
-    if corpus_path.is_file():
-        for lineno, line in enumerate(corpus_path.read_text(encoding="utf-8").splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise SuiteError([f"{corpus_path}:{lineno}: invalid JSON ({exc.msg})"]) from exc
-            if isinstance(row, dict) and row.get("holdout") is True:
-                clean = {k: v for k, v in row.items() if k != "holdout"}
-                holdout_rows.append(clean)
-                if clean.get("id"):
-                    holdout_ids.add(str(clean["id"]))
-                if clean.get("behavior"):
-                    bid = str(clean["behavior"])
-                    holdout_by_behavior[bid] = holdout_by_behavior.get(bid, 0) + 1
-            else:
-                public_lines.append(line)
-
-    if separate_holdout.is_file():
-        for lineno, line in enumerate(separate_holdout.read_text(encoding="utf-8").splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise SuiteError([f"{separate_holdout}:{lineno}: invalid JSON ({exc.msg})"]) from exc
-            if isinstance(row, dict):
-                clean = {k: v for k, v in row.items() if k != "holdout"}
-                holdout_rows.append(clean)
-                if clean.get("id"):
-                    holdout_ids.add(str(clean["id"]))
-                if clean.get("behavior"):
-                    bid = str(clean["behavior"])
-                    holdout_by_behavior[bid] = holdout_by_behavior.get(bid, 0) + 1
-
-    existing_out_rows: list[dict] = []
-    if not holdout_rows and holdout_out is not None and Path(holdout_out).is_file():
-        for line in Path(holdout_out).read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, dict):
-                existing_out_rows.append(row)
-                if row.get("behavior"):
-                    bid = str(row["behavior"])
-                    holdout_by_behavior[bid] = holdout_by_behavior.get(bid, 0) + 1
-
-    if holdout_rows and holdout_out is None:
-        raise SuiteError([
-            "holdout traces present; pass --holdout-out <external_path> to strip them before freezing"
-        ])
-
-    if holdout_rows:
-        out_path = Path(holdout_out).expanduser().resolve()  # type: ignore[arg-type]
-        if fdir in out_path.parents or out_path == fdir:
-            raise SuiteError([
-                f"--holdout-out must be outside feature directory {fdir}: {out_path}"
-            ])
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            "\n".join(canonical_json(row) for row in holdout_rows) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        if corpus_path.is_file():
-            corpus_path.write_text(
-                ("\n".join(public_lines) + "\n") if public_lines else "",
-                encoding="utf-8",
-                newline="\n",
-            )
-        if separate_holdout.is_file():
-            separate_holdout.unlink()
-
-        if behaviors_path.is_file() and holdout_ids:
-            pack_doc = yaml.safe_load(behaviors_path.read_text(encoding="utf-8"))
-            if isinstance(pack_doc, dict):
-                changed = False
-                for beh in pack_doc.get("behaviors") or []:
-                    if not isinstance(beh, dict):
-                        continue
-                    examples = beh.get("examples")
-                    if isinstance(examples, list):
-                        filtered = [ex for ex in examples if str(ex) not in holdout_ids]
-                        if len(filtered) != len(examples):
-                            beh["examples"] = filtered
-                            changed = True
-                if changed:
-                    behaviors_path.write_text(
-                        yaml.safe_dump(pack_doc, sort_keys=False, allow_unicode=True),
-                        encoding="utf-8",
-                        newline="\n",
-                    )
-
-    errors: list[str] = []
-    if behaviors_path.is_file():
-        pack_doc = yaml.safe_load(behaviors_path.read_text(encoding="utf-8")) or {}
-        if isinstance(pack_doc, dict):
-            for beh in pack_doc.get("behaviors") or []:
-                if not isinstance(beh, dict) or not beh.get("id"):
-                    continue
-                if str(beh.get("verifier") or "trace").strip().lower() == "test-adapter":
-                    continue
-                bid = str(beh["id"])
-                examples = beh.get("examples") or []
-                if not examples:
-                    errors.append(f"behavior {bid!r}: must retain >= 1 public trace after holdout stripping")
-                if require_holdout and holdout_by_behavior.get(bid, 0) < 1:
-                    errors.append(f"behavior {bid!r}: missing required holdout trace (--require-holdout)")
-    if errors:
-        raise SuiteError(errors)
-
-    effective_count = len(holdout_rows) if holdout_rows else len(existing_out_rows)
-    return {
-        "holdout_count": effective_count,
-        "stripped_now": len(holdout_rows),
-        "trace_ids": sorted(holdout_ids),
-        "holdout_out": str(Path(holdout_out).resolve()) if holdout_out and effective_count else None,
-    }
 
 
 def generate(

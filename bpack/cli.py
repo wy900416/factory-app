@@ -24,10 +24,9 @@ from bpack.contracts import (
     trace_matrix,
 )
 from bpack.corpus import load_corpus
-from bpack.coverage import evaluate_coverage
 from bpack.discriminating import verify_discriminating
-from bpack.discovery import discover_business_surface
-from bpack.frozen import audit_suite_change, generate, load_suite, run_suite, strip_holdout_traces
+from bpack.discovery import discover_test_inventory
+from bpack.frozen import audit_suite_change, generate, load_suite, run_suite
 from bpack.gate import run_gate
 from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
@@ -143,8 +142,8 @@ def cmd_prompt(args) -> int:
 def cmd_discover(args) -> int:
     root = _root(args)
     if args.json:
-        surface = discover_business_surface(root, args.source)
-        _write(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2) + "\n", args.out, root)
+        inv = discover_test_inventory(root, args.source)
+        _write(json.dumps(inv, ensure_ascii=False, indent=2) + "\n", args.out, root)
         return 0
     _write(build_discover_prompt(args.feature, args.source, root=root), args.out, root)
     return 0
@@ -297,29 +296,6 @@ def cmd_check_discriminating(args) -> int:
     return 0 if not disc_errors else 1
 
 
-def cmd_coverage(args) -> int:
-    root = _root(args)
-    selector = args.feature
-    fdir = default_feature(root) if selector is None else resolve_feature(root, selector)
-    surface_override = (
-        _parse_json_arg(args.discovered_surface_json, label="--discovered-surface-json", expected_type=dict)
-        if args.discovered_surface_json is not None
-        else None
-    )
-    rep = evaluate_coverage(
-        root,
-        feature_id=fdir.name,
-        source_override=args.source,
-        required_frs=args.required_fr or (),
-        discovered_surface_override=surface_override,
-    )
-    if args.format == "json":
-        print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
-    else:
-        sys.stdout.write(rep.to_markdown())
-    return 0 if rep.gate_ok else 1
-
-
 def cmd_test_adapter(args) -> int:
     root = _root(args)
     fdir, contract = _feature_contract(args.feature, root)
@@ -341,12 +317,6 @@ def cmd_freeze(args) -> int:
         for oq in oqs:
             print(f"error: {oq['location']}: unresolved open question ({oq['id']}): {oq['question']}", file=sys.stderr)
         return 1
-
-    holdout_out = _resolve(args.holdout_out, root) if args.holdout_out else None
-    holdout_info = strip_holdout_traces(fdir, holdout_out, require_holdout=bool(args.require_holdout))
-    if holdout_info["stripped_now"]:
-        print(f"stripped {holdout_info['stripped_now']} holdout trace(s) to {holdout_info['holdout_out']}", file=sys.stderr)
-        fdir, contract = _feature_contract(args.feature, root)
 
     out = _resolve(args.out, root) if args.out else contract.suite_path(root)
     if out is None:
@@ -439,7 +409,6 @@ def cmd_gate(args) -> int:
         head=args.head,
         allow_inline_chg=bool(args.allow_inline_chg),
         features=args.feature,
-        holdout=args.holdout,
         checkout_head=args.checkout_head,
     )
     rendered = (
@@ -525,11 +494,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--out")
     p_pr.set_defaults(func=cmd_prompt)
 
-    p_disc = sub.add_parser("discover", help="emit brownfield discovery prompt or surface JSON")
+    p_disc = sub.add_parser("discover", help="emit test inventory JSON or brownfield discovery prompt")
     p_disc.add_argument("--feature", required=False, default="001-baseline")
     p_disc.add_argument("--source")
     p_disc.add_argument("--root", default=".")
-    p_disc.add_argument("--json", action="store_true", help="emit discovered BusinessSurface as JSON")
+    p_disc.add_argument("--json", action="store_true", help="emit discovered test inventory as JSON")
     p_disc.add_argument("--out")
     p_disc.set_defaults(func=cmd_discover)
 
@@ -566,15 +535,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc_chk.add_argument("--format", choices=["text", "json"], default="text")
     p_disc_chk.set_defaults(func=cmd_check_discriminating)
 
-    p_cov = sub.add_parser("coverage", help="evaluate business behavior coverage completeness")
-    p_cov.add_argument("--root", default=".")
-    p_cov.add_argument("--feature")
-    p_cov.add_argument("--source")
-    p_cov.add_argument("--required-fr", action="append", default=[])
-    p_cov.add_argument("--discovered-surface-json")
-    p_cov.add_argument("--format", choices=["text", "json"], default="text")
-    p_cov.set_defaults(func=cmd_coverage)
-
     p_ta = sub.add_parser("test-adapter", help="run runner.yaml integration-test adapter (e.g. JUnit XML)")
     p_ta.add_argument("--root", default=".")
     p_ta.add_argument("--feature")
@@ -585,8 +545,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_frz.add_argument("--root", default=".")
     p_frz.add_argument("--feature")
     p_frz.add_argument("--out")
-    p_frz.add_argument("--holdout-out")
-    p_frz.add_argument("--require-holdout", action="store_true")
     p_frz.add_argument("--verify-discriminating", action="store_true")
     p_frz.set_defaults(func=cmd_freeze)
 
@@ -613,13 +571,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prot.add_argument("--format", choices=["json", "markdown"], default="json")
     p_prot.set_defaults(func=cmd_protect)
 
-    p_gate = sub.add_parser("gate", help="unified fail-closed gate (protect + contract + check + reconcile + frozen)")
+    p_gate = sub.add_parser("gate", help="unified fail-closed gate (protect + contract + check + frozen + test-adapter)")
     p_gate.add_argument("--root", default=".")
     p_gate.add_argument("--base")
     p_gate.add_argument("--head", default=None)
     p_gate.add_argument("--allow-inline-chg", action="store_true")
     p_gate.add_argument("--feature", action="append", default=[])
-    p_gate.add_argument("--holdout")
     p_gate.add_argument("--checkout-head", action="store_true", default=None)
     p_gate.add_argument("--no-checkout-head", action="store_false", dest="checkout_head")
     p_gate.add_argument("--format", choices=["json", "markdown"], default="json")

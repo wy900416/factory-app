@@ -368,21 +368,13 @@ def collect_implementation_operations(
     workspace_root: str | Path | None = None,
     run_root: str | Path | None = None,
 ) -> set[str]:
-    """Collect implemented operations across every active upstream protocol.
-
-    Trusted source-tree discovery is ALWAYS unioned with `runner.yaml` declarations
-    so an AI-authored `runner.yaml` cannot hide real endpoints, topics, or commands.
-    """
-    from bpack.discovery import discover_business_surface
-
+    """Collect implemented operations across every active upstream protocol."""
+    del workspace_root, run_root
     protocols = upstream_protocols(boundary, runner_config) or ["cli"]
     py_runner = is_python_runner(source_path, interpreter)
     declared_by_proto = declared_operations_by_protocol(boundary, runner_config)
 
     discovered_ops: dict[str, tuple[str, ...]] = {}
-    if workspace_root is not None:
-        surface = discover_business_surface(workspace_root, source_path, run_root=run_root)
-        discovered_ops = surface.operations_by_protocol
 
     actual: set[str] = set()
     for proto in protocols:

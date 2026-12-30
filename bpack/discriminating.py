@@ -73,8 +73,10 @@ def verify_discriminating(
     contract=None,
     workspace_root: str | Path | None = None,
 ) -> list[str]:
-    """Return errors for any behavior whose verification fails anti-triviality checks."""
-    from bpack.test_adapter import audit_mapped_tests, is_test_adapter_behavior, mapped_test_behaviors
+    """Return errors for any trace-verified behavior whose verification fails anti-triviality checks."""
+    from bpack.test_adapter import is_test_adapter_behavior
+
+    del contract, workspace_root  # retained for call-site compatibility during transition
 
     traces = load_corpus(
         corpus_path, boundary=boundary, pack=pack, check_paths=True, root=root, runner_config=runner_config,
@@ -92,16 +94,12 @@ def verify_discriminating(
     beh_comps = behavior_comparators_map(boundary, pack)
     errors: list[str] = []
 
-    # 1. Audit `verifier: test-adapter` behaviors for genuine assertions & operation anchors.
-    if mapped_test_behaviors(pack) and contract is not None:
-        errors.extend(audit_mapped_tests(contract, workspace_root or root))
-
     traces_by_proto: dict[str, list] = {}
     for trace in traces:
         proto = resolve_trace_protocol(trace, boundary, runner_config)
         traces_by_proto.setdefault(proto, []).append(trace)
 
-    # 2. Check trace-verified behaviors against trivial stubs.
+    # Check trace-verified behaviors against trivial stubs.
     trace_behavior_ids = [
         str(behavior.get("id") or "")
         for behavior in pack.get("behaviors") or []

@@ -169,9 +169,6 @@ class RunState:
     escalation_summary: str | None = None
     last_error: str | None = None
     last_gate_summary: dict[str, Any] | None = None
-    holdout_path: str | None = None
-    holdout_required: bool = False
-    holdout_count: int = 0
     last_failure_signature: str | None = None
     repeat_failure_count: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -210,9 +207,6 @@ class RunState:
             "escalation_summary": self.escalation_summary,
             "last_error": self.last_error,
             "last_gate_summary": self.last_gate_summary,
-            "holdout_path": self.holdout_path,
-            "holdout_required": self.holdout_required,
-            "holdout_count": self.holdout_count,
             "last_failure_signature": self.last_failure_signature,
             "repeat_failure_count": self.repeat_failure_count,
             "metadata": self.metadata,
@@ -250,9 +244,6 @@ class RunState:
             escalation_summary=data.get("escalation_summary"),
             last_error=data.get("last_error"),
             last_gate_summary=data.get("last_gate_summary"),
-            holdout_path=data.get("holdout_path"),
-            holdout_required=bool(data.get("holdout_required", False)),
-            holdout_count=int(data.get("holdout_count") or 0),
             last_failure_signature=data.get("last_failure_signature"),
             repeat_failure_count=int(data.get("repeat_failure_count") or 0),
             metadata=dict(data.get("metadata") or {}),
