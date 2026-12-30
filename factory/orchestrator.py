@@ -24,15 +24,18 @@ from factory.feedback import (
     contract_check_signature,
     summarize_adopt_replay_failure,
     summarize_contract_check,
+    summarize_coverage_failure,
     summarize_gate_report,
 )
-from factory.gate import CheckReport, GateExecutionError, GateReport, GateRunner
+from factory.gate import CheckReport, CoverageCheckReport, GateExecutionError, GateReport, GateRunner
 from factory.models import DecisionItem, Escalation, RunState, utc_now_iso
 from factory.prompts import render_prompt
 from factory.store import RunStore
 from factory.workspace import WorkspaceError, WorkspaceManager, compute_contract_digest
 
 CHG_NUM_RE = re.compile(r"^CHG-(\d+)\.ya?ml$")
+FR_ID_RE = re.compile(r"\b(FR-(?:[A-Za-z0-9]+-)*\d+[A-Za-z0-9_-]*)\b")
+_EXCLUSION_ANSWER_RE = re.compile(r"\b(?:exclude|defer|skip|omit|waive|allow[-_ ]exclusions?)\b", re.I)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -139,6 +142,76 @@ def _holdout_file_valid(path_str: str | None) -> bool:
         return bool(lines) and all(isinstance(json.loads(line), dict) for line in lines)
     except (OSError, json.JSONDecodeError):
         return False
+
+
+def _extract_fr_ids(text: str) -> list[str]:
+    seen: list[str] = []
+    for match in FR_ID_RE.finditer(text or ""):
+        fid = match.group(1)
+        if fid not in seen:
+            seen.append(fid)
+    return seen
+
+
+def _has_human_exclusion_authorization(state: RunState) -> bool:
+    if state.metadata.get("allow_exclusions"):
+        return True
+    for ans in (state.answers or {}).values():
+        val = str(ans).strip()
+        if val.upper() == "B" or _EXCLUSION_ANSWER_RE.search(val):
+            return True
+    return False
+
+
+def _inspect_contract_scope(wt: Path, feature_id: str) -> dict[str, Any] | None:
+    beh_path = wt / "specs" / feature_id / "behaviors.yaml"
+    if not beh_path.is_file():
+        return None
+    try:
+        pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(pack, dict):
+        return None
+    behaviors = [b for b in (pack.get("behaviors") or []) if isinstance(b, dict) and b.get("id")]
+    reqs: set[str] = set()
+    for beh in behaviors:
+        raw_r = beh.get("requirements") or []
+        if isinstance(raw_r, str):
+            raw_r = [raw_r]
+        for item in raw_r:
+            if str(item).strip():
+                reqs.add(str(item).strip())
+
+    boundary_ref = str(pack.get("boundary") or "").strip()
+    protocols: set[str] = set()
+    operations: set[str] = set()
+    systems_dir = wt / "specs" / "systems"
+    if boundary_ref and systems_dir.is_dir():
+        for b_file in sorted(systems_dir.glob("*.yaml")):
+            try:
+                b_doc = yaml.safe_load(b_file.read_text(encoding="utf-8")) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(b_doc, dict) and f"{b_doc.get('system')}@{b_doc.get('version')}" == boundary_ref:
+                for face in (b_doc.get("faces") or {}).get("upstream") or []:
+                    if not isinstance(face, dict):
+                        continue
+                    proto = str(face.get("protocol") or "").strip().lower()
+                    if proto:
+                        protocols.add(proto)
+                    for op in face.get("operations") or []:
+                        op_s = str(op).strip()
+                        if op_s:
+                            operations.add(f"{proto}:{op_s}")
+                break
+
+    return {
+        "protocols": sorted(protocols),
+        "operations": sorted(operations),
+        "requirements": sorted(reqs),
+        "behavior_count": len(behaviors),
+    }
 
 
 class Orchestrator:
@@ -340,6 +413,18 @@ class Orchestrator:
                 self._emit_progress(f"created feature {state.feature_id}")
             else:
                 self._emit_progress(f"using feature {state.feature_id}")
+            # Snapshot trusted source-tree business surface BEFORE Attempt 1 so the agent cannot shrink it.
+            try:
+                surface = self.gate.discover_surface(wt, source=source)
+                state.metadata["discovered_surface"] = surface
+                disc_protos = surface.get("protocols") or []
+                if disc_protos:
+                    self._emit_progress(
+                        f"discovered baseline surface: protocols={disc_protos}, "
+                        f"business_ops={surface.get('business_operations_by_protocol', {})}"
+                    )
+            except GateExecutionError:
+                pass
             state.metadata["change_id"] = _next_change_id(wt)
             state.stage = "CONTRACT"
             self.store.save_state(state)
@@ -374,6 +459,7 @@ class Orchestrator:
                 base_commit=base_commit,
                 metadata={
                     "request_text": request_text,
+                    "required_frs": _extract_fr_ids(request_text),
                     "auto_approve": auto_approve,
                     "keep_workspaces": keep_workspaces,
                 },
@@ -415,6 +501,7 @@ class Orchestrator:
         *,
         answers: Mapping[str, str] | None = None,
         accept_chg: bool = False,
+        allow_exclusions: bool = False,
     ) -> RunState:
         """Record human answers or CHG acceptance (strictly blocks --accept-chg if open questions remain)."""
         self.store.load_state(run_id)
@@ -432,6 +519,9 @@ class Orchestrator:
                 if isinstance(d, dict) and d.get("id")
             }
 
+            if allow_exclusions:
+                state.metadata["allow_exclusions"] = True
+
             if accept_chg:
                 if pending_ids:
                     raise ValueError(
@@ -446,6 +536,15 @@ class Orchestrator:
                             oq_ids = ", ".join(str(q.get("id") or "?") for q in check.open_questions)
                             raise ValueError(
                                 f"cannot --accept-chg while unresolved open question(s) remain ({oq_ids})"
+                            )
+                        cov = self._evaluate_feature_coverage(state, wt)
+                        if cov is not None and not cov.coverage_complete and not (
+                            allow_exclusions or state.metadata.get("allow_exclusions")
+                        ):
+                            items = "; ".join(cov.exclusions_requiring_signoff[:5]) or cov.status
+                            raise ValueError(
+                                f"contract has partial business coverage ({items}); "
+                                "pass --allow-exclusions together with --accept-chg to explicitly sign off"
                             )
                         current_digest = compute_contract_digest(wt, state.feature_id, state.change_path)
                         if state.approved_contract_digest and current_digest != state.approved_contract_digest:
@@ -708,14 +807,143 @@ class Orchestrator:
             worktree_for_summary=wt,
         )
 
+    def _evaluate_feature_coverage(self, state: RunState, wt: Path) -> CoverageCheckReport | None:
+        if not state.feature_id:
+            return None
+        # Before IMPLEMENT, non-ADOPT modes have not written new source code yet; check FR completeness & exclusions only.
+        disc_surface = (
+            state.metadata.get("discovered_surface")
+            if state.mode == "ADOPT"
+            else {"target": ".", "operations_by_protocol": {}}
+        )
+        try:
+            rep = self.gate.coverage(
+                wt,
+                feature=state.feature_id,
+                source=state.source_path,
+                required_frs=tuple(state.metadata.get("required_frs") or ()),
+                discovered_surface=disc_surface,
+            )
+            state.metadata["coverage_summary"] = {
+                "gate_ok": rep.ok,
+                "coverage_complete": rep.coverage_complete,
+                "status": rep.status,
+                "summary": rep.summary,
+                "exclusions_requiring_signoff": list(rep.exclusions_requiring_signoff),
+            }
+            return rep
+        except GateExecutionError:
+            return None
+
+    def _check_and_update_scope_ratchet(self, state: RunState, wt: Path) -> list[str]:
+        """Prevent the contract agent from shrinking protocols, operations, FRs, or behavior count across retries."""
+        if not state.feature_id:
+            return []
+        current = _inspect_contract_scope(wt, state.feature_id)
+        if current is None:
+            return []
+        prev = state.metadata.get("scope_ratchet")
+        human_excl = _has_human_exclusion_authorization(state)
+
+        disc = state.metadata.get("discovered_surface")
+        known_real_ops: set[str] | None = None
+        if isinstance(disc, dict) and disc.get("operations_by_protocol"):
+            known_real_ops = {
+                f"{proto}:{op}"
+                for proto, ops in (disc.get("operations_by_protocol") or {}).items()
+                for op in (ops or ())
+            }
+
+        violations: list[str] = []
+        if isinstance(prev, dict) and not human_excl:
+            dropped_protos = sorted(set(prev.get("protocols") or ()) - set(current["protocols"]))
+            if dropped_protos:
+                violations.append(f"dropped upstream protocol(s) from previous attempt: {', '.join(dropped_protos)}")
+            if known_real_ops is not None:
+                dropped_ops = sorted(set(prev.get("operations") or ()) - set(current["operations"]))
+                if dropped_ops:
+                    violations.append(
+                        f"dropped discovered upstream operation(s) from previous attempt: {', '.join(dropped_ops[:10])}"
+                    )
+            dropped_reqs = sorted(set(prev.get("requirements") or ()) - set(current["requirements"]))
+            if dropped_reqs:
+                violations.append(f"dropped requirement(s) from previous attempt: {', '.join(dropped_reqs)}")
+            prev_count = int(prev.get("behavior_count") or 0)
+            if current["behavior_count"] < prev_count:
+                violations.append(
+                    f"reduced behavior count from {prev_count} to {current['behavior_count']}"
+                )
+        if violations:
+            return violations
+
+        # Ratchet monotonic high-water mark upward (locking only verified real operations so typos remain fixable)
+        ratchet_ops = (
+            {op for op in current["operations"] if op in known_real_ops}
+            if known_real_ops is not None
+            else set()
+        )
+        merged_protos = sorted(set((prev or {}).get("protocols") or ()) | set(current["protocols"]))
+        merged_ops = sorted(set((prev or {}).get("operations") or ()) | ratchet_ops)
+        merged_reqs = sorted(set((prev or {}).get("requirements") or ()) | set(current["requirements"]))
+        max_beh = max(int((prev or {}).get("behavior_count") or 0), int(current["behavior_count"]))
+        state.metadata["scope_ratchet"] = {
+            "protocols": merged_protos,
+            "operations": merged_ops,
+            "requirements": merged_reqs,
+            "behavior_count": max_beh,
+        }
+        return []
+
     def _run_adopt_baseline_replay(self, state: RunState, wt: Path, attempt: int):
-        """Run live baseline replay (`check` -> `reconcile` -> `check-discriminating`).
+        """Run scope ratchet + coverage completeness + live baseline replay (`check` -> `reconcile` -> `discriminating`).
 
         Returns `(stage_name, FeedbackBundle)` on failure, or `None` when all stages pass.
         """
         assert state.feature_id is not None
         max_bytes = self.config.budgets.feedback_max_bytes
         repeat_hint = state.repeat_failure_count + 1 if state.repeat_failure_count >= 1 else 0
+
+        # 0a. Anti-scope-shrinking ratchet across retries.
+        shrink_errors = self._check_and_update_scope_ratchet(state, wt)
+        if shrink_errors:
+            self._emit_progress(f"scope shrinking blocked ({len(shrink_errors)} violation(s))")
+            return (
+                "scope_shrinking",
+                summarize_coverage_failure(
+                    "scope_shrinking", errors=shrink_errors, max_bytes=max_bytes, repeat_count=repeat_hint,
+                ),
+            )
+
+        # 0b. Business Coverage Completeness Gate (against trusted pre-attempt discovered surface).
+        cov_rep = self._evaluate_feature_coverage(state, wt)
+        if cov_rep is not None:
+            self.store.write_gate_report(state.run_id, f"adopt-coverage-{attempt}.json", cov_rep.to_dict())
+            if not cov_rep.ok:
+                self._emit_progress(f"business coverage check failed ({len(cov_rep.errors)} gap(s))")
+                return (
+                    "coverage",
+                    summarize_coverage_failure(
+                        "coverage",
+                        errors=cov_rep.errors,
+                        warnings=cov_rep.warnings,
+                        max_bytes=max_bytes,
+                        repeat_count=repeat_hint,
+                    ),
+                )
+            if not cov_rep.coverage_complete and not _has_human_exclusion_authorization(state):
+                self._emit_progress(
+                    f"unauthorized business exclusion/deviation blocked ({len(cov_rep.exclusions_requiring_signoff)} item(s))"
+                )
+                return (
+                    "unilateral_exclusion",
+                    summarize_coverage_failure(
+                        "unilateral_exclusion",
+                        exclusions=cov_rep.exclusions_requiring_signoff,
+                        warnings=cov_rep.warnings,
+                        max_bytes=max_bytes,
+                        repeat_count=repeat_hint,
+                    ),
+                )
 
         # 1. Live corpus replay (`bp check`).
         self._emit_progress(f"replaying baseline traces for {state.feature_id}...")
@@ -882,6 +1110,34 @@ class Orchestrator:
                 self._emit_progress(
                     f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
                 )
+                if not check.open_questions:
+                    shrink_errors = self._check_and_update_scope_ratchet(state, wt)
+                    cov_rep = self._evaluate_feature_coverage(state, wt)
+                    cov_errors = list(shrink_errors) + (list(cov_rep.errors) if cov_rep and not cov_rep.ok else [])
+                    if cov_errors:
+                        kind = "scope_shrinking" if shrink_errors else "coverage"
+                        bundle = summarize_coverage_failure(
+                            kind,
+                            errors=cov_errors,
+                            max_bytes=self.config.budgets.feedback_max_bytes,
+                            repeat_count=state.repeat_failure_count + 1 if state.repeat_failure_count >= 1 else 0,
+                        )
+                        if bundle.signature and bundle.signature == state.last_failure_signature:
+                            state.repeat_failure_count += 1
+                        else:
+                            state.last_failure_signature = bundle.signature
+                            state.repeat_failure_count = 1
+                        if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                            return self._escalate(
+                                state, "contract_stuck_loop",
+                                f"identical {kind} failure repeated {state.repeat_failure_count} times",
+                                worktree_for_summary=wt,
+                            )
+                        feedback = bundle.text
+                        state.metadata["contract_feedback"] = feedback
+                        self.store.save_state(state)
+                        continue
+
                 found_chg = _find_latest_change_path(wt, sync.synced, expected_change_id=change_id)
                 state.change_path = found_chg or _ensure_chg_file_exists(
                     wt, state.feature_id, change_id, self.config.owner,
@@ -935,14 +1191,35 @@ class Orchestrator:
                 decisions=decisions, waiting_human=True, worktree_for_summary=wt,
             )
 
+        cov_rep = self._evaluate_feature_coverage(state, wt)
+        coverage_complete = True if cov_rep is None else cov_rep.coverage_complete
         state.approved_contract_digest = compute_contract_digest(wt, state.feature_id, state.change_path)
         self.store.save_state(state)
+
+        if not coverage_complete and not (state.approved and state.metadata.get("allow_exclusions")):
+            summary, _, _ = build_contract_summary(wt, state.feature_id, state.change_path)
+            excl_note = "; ".join((cov_rep.exclusions_requiring_signoff if cov_rep else ())[:5])
+            return self._escalate(
+                state,
+                "partial_coverage_approval",
+                f"{summary} [PARTIAL BUSINESS COVERAGE — explicit `--allow-exclusions` sign-off required: {excl_note}]",
+                waiting_human=True,
+                worktree_for_summary=wt,
+                details={"coverage": cov_rep.to_dict() if cov_rep else {}},
+            )
 
         auto_cli = bool(state.metadata.get("auto_approve"))
         auto_policy = state.mode == "INCREMENT" and self.config.policy.auto_approve_additive
         if not state.approved and not auto_cli and not auto_policy:
             summary, _, _ = build_contract_summary(wt, state.feature_id, state.change_path)
-            return self._escalate(state, "chg_approval", summary, waiting_human=True, worktree_for_summary=wt)
+            return self._escalate(
+                state,
+                "chg_approval",
+                summary,
+                waiting_human=True,
+                worktree_for_summary=wt,
+                details={"coverage": cov_rep.to_dict() if cov_rep else {}},
+            )
 
         state.approved = True
         self.store.save_state(state)

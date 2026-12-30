@@ -336,6 +336,26 @@ def _trace_http_requests(traces: list[Trace]) -> list[tuple[str, str]]:
     return observed
 
 
+def _align_discovered_http_routes(discovered: set[str], declared: set[str]) -> set[str]:
+    """Align discovered HTTP route param names (e.g. `{orderId}`) to matching declared templates (`{id}`)."""
+    param_re = re.compile(r"\{[^/}]+\}")
+    by_canon: dict[str, str] = {}
+    for dec in declared:
+        parts = dec.strip().split(maxsplit=1)
+        if len(parts) == 2:
+            canon = f"{parts[0].upper()} {param_re.sub('{}', parts[1].rstrip('/') or '/')}"
+            by_canon.setdefault(canon, dec)
+    aligned: set[str] = set()
+    for op in discovered:
+        parts = op.strip().split(maxsplit=1)
+        if len(parts) == 2:
+            canon = f"{parts[0].upper()} {param_re.sub('{}', parts[1].rstrip('/') or '/')}"
+            aligned.add(by_canon.get(canon, op))
+        else:
+            aligned.add(op)
+    return aligned
+
+
 def collect_implementation_operations(
     source_path: str | Path,
     boundary: dict,
@@ -345,31 +365,60 @@ def collect_implementation_operations(
     declared_cli_commands: list[str] | set[str] | None = None,
     declared_routes: list[str] | set[str] | None = None,
     declared_topics: list[str] | set[str] | None = None,
+    workspace_root: str | Path | None = None,
+    run_root: str | Path | None = None,
 ) -> set[str]:
-    """Collect implemented operations across every active upstream protocol."""
+    """Collect implemented operations across every active upstream protocol.
+
+    Trusted source-tree discovery is ALWAYS unioned with `runner.yaml` declarations
+    so an AI-authored `runner.yaml` cannot hide real endpoints, topics, or commands.
+    """
+    from bpack.discovery import discover_business_surface
+
     protocols = upstream_protocols(boundary, runner_config) or ["cli"]
     py_runner = is_python_runner(source_path, interpreter)
+    declared_by_proto = declared_operations_by_protocol(boundary, runner_config)
+
+    discovered_ops: dict[str, tuple[str, ...]] = {}
+    if workspace_root is not None:
+        surface = discover_business_surface(workspace_root, source_path, run_root=run_root)
+        discovered_ops = surface.operations_by_protocol
+
     actual: set[str] = set()
     for proto in protocols:
+        disc_for_proto = set(discovered_ops.get(proto) or ())
         if proto == "kafka":
             if declared_topics is not None:
                 actual.update(str(t) for t in declared_topics)
+                actual.update(disc_for_proto)
             elif py_runner:
                 actual.update(scan_kafka_topics_file(source_path))
+                actual.update(disc_for_proto)
+            elif disc_for_proto:
+                actual.update(disc_for_proto)
             else:
                 raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
         elif proto == "http":
+            aligned_disc = _align_discovered_http_routes(disc_for_proto, declared_by_proto.get("http", set()))
             if declared_routes is not None:
                 actual.update(_normalize_http_op(str(r)) for r in declared_routes)
+                actual.update(aligned_disc)
             elif py_runner:
                 actual.update(scan_http_routes_file(source_path))
+                actual.update(aligned_disc)
+            elif aligned_disc:
+                actual.update(aligned_disc)
             else:
                 raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
         elif proto == "cli":
             if declared_cli_commands is not None:
                 actual.update(str(c) for c in declared_cli_commands)
+                actual.update(disc_for_proto)
             elif py_runner:
                 actual.update(scan_cli_commands_file(source_path))
+                actual.update(disc_for_proto)
+            elif disc_for_proto:
+                actual.update(disc_for_proto)
             else:
                 raise ValueError("non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml")
         else:
@@ -377,6 +426,8 @@ def collect_implementation_operations(
                 actual.update(str(c) for c in declared_cli_commands)
             elif py_runner:
                 actual.update(scan_cli_commands_file(source_path))
+            elif disc_for_proto:
+                actual.update(disc_for_proto)
             else:
                 raise ValueError(
                     f"non-Python runner must declare `commands`, `routes`, or `topics` in runner.yaml for protocol {proto!r}"

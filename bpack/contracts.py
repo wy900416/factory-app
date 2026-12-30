@@ -431,6 +431,31 @@ def check_contracts(root: Path, feature_ids: list[str] | tuple[str, ...] = ()) -
                     for err in exc.errors:
                         issues.append({"level": "error", "code": "corpus.invalid", "message": err})
 
+                # Requirement (`FR-*`) completeness check against spec.md
+                from bpack.coverage import extract_declared_requirements
+
+                spec_path = fdir / "spec.md"
+                spec_text = spec_path.read_text(encoding="utf-8") if spec_path.is_file() else ""
+                declared_frs = extract_declared_requirements(spec_text)
+                if declared_frs:
+                    tmat = trace_matrix(root, fdir)
+                    req_map = tmat.get("requirements") or {}
+                    oq_blob = " ".join(q.get("question", "") for q in oqs)
+                    for rid in declared_frs:
+                        info = req_map.get(rid)
+                        if info and info.get("behaviors") and info.get("traces"):
+                            continue
+                        if rid in oq_blob:
+                            continue
+                        issues.append({
+                            "level": "error",
+                            "code": "contract.uncovered_requirement",
+                            "message": (
+                                f"{fdir.name}: declared requirement {rid!r} in spec.md has no covering "
+                                "behavior (`requirements: [...]`) and executable corpus trace"
+                            ),
+                        })
+
         errs = sum(1 for i in issues if i["level"] == "error")
         warns = sum(1 for i in issues if i["level"] == "warning")
         total_errors += errs
@@ -538,7 +563,12 @@ def build_contract_prompt(feature_id: str) -> str:
     )
 
 
-def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
+def build_discover_prompt(
+    feature_id: str,
+    source: str | None = None,
+    *,
+    root: str | Path | None = None,
+) -> str:
     src_note = (
         f"Target implementation / subproject: `{source}`\n"
         f"(If this repository is a **monorepo**, scope discovery **strictly** to `{source}` — "
@@ -546,10 +576,19 @@ def build_discover_prompt(feature_id: str, source: str | None = None) -> str:
         if source
         else ""
     )
+    surface_block = ""
+    if root is not None:
+        from bpack.discovery import discover_business_surface, format_discovered_surface_markdown
+
+        surface = discover_business_surface(root, source)
+        md = format_discovered_surface_markdown(surface)
+        if md:
+            surface_block = md + "\n"
     source_example = source or "src/app.py"
     return (
         f"# Brownfield Behavior Discovery (`{feature_id}`)\n\n"
         f"{src_note}"
+        f"{surface_block}"
         f"Inspect the existing implementation (read-only; do NOT modify source code) and draft these files\n"
         f"following the **exact** schemas and field names below so `bp check-contract` passes.\n\n"
         f"## Required Files\n\n"

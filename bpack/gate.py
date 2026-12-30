@@ -21,6 +21,7 @@ from bpack.contracts import (
     resolve_feature,
 )
 from bpack.corpus import CorpusError, load_corpus
+from bpack.coverage import CoverageReport, evaluate_coverage
 from bpack.frozen import SuiteError, load_suite, run_suite
 from bpack.protect import report as protection_report
 from bpack.reconcile import collect_implementation_operations
@@ -52,10 +53,27 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheck, ...] = field(default_factory=tuple)
+    coverage_reports: tuple[CoverageReport, ...] = field(default_factory=tuple)
 
     @property
     def ok(self) -> bool:
         return bool(self.checks) and all(check.ok for check in self.checks)
+
+    @property
+    def tests_passed(self) -> bool:
+        test_checks = [
+            c for c in self.checks
+            if c.name.startswith(("check:", "frozen:", "holdout:"))
+        ]
+        return bool(test_checks) and all(c.ok for c in test_checks)
+
+    @property
+    def coverage_complete(self) -> bool:
+        if not self.ok:
+            return False
+        if not self.coverage_reports:
+            return True
+        return all(rep.coverage_complete for rep in self.coverage_reports)
 
     @property
     def exit_code(self) -> int:
@@ -68,6 +86,8 @@ class GateReport:
             "base": self.base,
             "head": self.head,
             "ok": self.ok,
+            "tests_passed": self.tests_passed,
+            "coverage_complete": self.coverage_complete,
             "exit_code": self.exit_code,
             "features": list(self.features),
             "summary": {
@@ -75,15 +95,19 @@ class GateReport:
                 "passed": passed,
                 "failed": len(self.checks) - passed,
             },
+            "coverage": {rep.feature: rep.to_dict() for rep in self.coverage_reports},
             "checks": [check.to_dict() for check in self.checks],
         }
 
     def to_markdown(self) -> str:
+        cov_label = "COMPLETE" if self.coverage_complete else "PARTIAL / INCOMPLETE"
         lines = [
             "# Gate report",
             "",
             f"- root: `{self.root}`",
             f"- status: {'PASS' if self.ok else 'FAIL'}",
+            f"- tests passed: {'YES' if self.tests_passed else 'NO'}",
+            f"- business coverage: {cov_label}",
             f"- features: {', '.join(self.features) or '-'}",
             "",
             "| check | status | detail |",
@@ -208,6 +232,7 @@ def _run_gate_on_root(
         ))
 
     verified_features: list[str] = []
+    coverage_reports: list[CoverageReport] = []
     for fdir in target_dirs:
         feature_id = fdir.name
         contract = load_contract(exec_root, fdir)
@@ -325,6 +350,8 @@ def _run_gate_on_root(
                 declared_cli_commands=contract.implementation_commands,
                 declared_routes=contract.implementation_routes,
                 declared_topics=contract.implementation_topics,
+                workspace_root=exec_root,
+                run_root=run_root,
             )
             rec = run_reconcile(
                 boundary,
@@ -341,6 +368,29 @@ def _run_gate_on_root(
             ))
         except (CorpusError, ValueError, OSError) as exc:
             checks.append(GateCheck(name=f"reconcile:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
+
+        try:
+            cov_rep = evaluate_coverage(
+                exec_root,
+                feature_id=feature_id,
+                allow_protocol_slice=bool(features),
+            )
+            coverage_reports.append(cov_rep)
+            cov_sum = cov_rep.to_dict()["summary"]
+            cov_detail = (
+                f"{cov_rep.status_label}: "
+                f"{cov_sum['business_operations_covered']}/{cov_sum['business_operations_discovered']} business op(s), "
+                f"{cov_sum['business_operations_excluded']} excluded, "
+                f"{cov_sum['business_operations_missing']} missing"
+            )
+            checks.append(GateCheck(
+                name=f"coverage:{feature_id}",
+                ok=cov_rep.gate_ok,
+                detail=cov_detail,
+                errors=cov_rep.errors,
+            ))
+        except (ValueError, OSError) as exc:
+            checks.append(GateCheck(name=f"coverage:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
 
         suite_path = contract.suite_path(exec_root)
         suite_label = contract.suite_name or feature_id
@@ -426,6 +476,7 @@ def _run_gate_on_root(
         head=head if (base or head) else None,
         features=tuple(verified_features),
         checks=tuple(checks),
+        coverage_reports=tuple(coverage_reports),
     )
 
 

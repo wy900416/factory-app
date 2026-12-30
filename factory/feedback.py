@@ -212,3 +212,62 @@ def summarize_adopt_replay_failure(
     signature = hashlib.sha256("|".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]
     text = _truncate_utf8("\n".join(lines).rstrip() + "\n", max_bytes=max_bytes)
     return FeedbackBundle(text=text, signature=signature, failed_checks=(stage,))
+
+
+def summarize_coverage_failure(
+    kind: str,
+    *,
+    errors: Sequence[str] = (),
+    exclusions: Sequence[str] = (),
+    warnings: Sequence[str] = (),
+    max_bytes: int = 6144,
+    repeat_count: int = 0,
+) -> FeedbackBundle:
+    """Build repair feedback when business coverage is incomplete or scope was reduced."""
+    title_map = {
+        "coverage": "Business Coverage Completeness Failed (Missing Business Paths)",
+        "scope_shrinking": "Verification Scope Reduction Blocked",
+        "unilateral_exclusion": "Unauthorized Business Path Exclusion Blocked",
+    }
+    lines = [f"## {title_map.get(kind, 'Coverage Check Failed')}", ""]
+    if repeat_count >= 2:
+        lines += [
+            "> **Note:** The exact same coverage / scope violation repeated in consecutive attempts. "
+            "Do NOT shrink the contract or drop protocols/endpoints; add executable behaviors and traces.",
+            "",
+        ]
+    sig_parts: list[str] = [kind]
+    for err in list(errors)[:20]:
+        compact = _compact_value(err, limit=300)
+        lines.append(f"- {compact}")
+        sig_parts.append(compact)
+    for ex in list(exclusions)[:15]:
+        compact = _compact_value(ex, limit=300)
+        lines.append(f"- {compact}")
+        sig_parts.append(compact)
+    for warn in list(warnings)[:8]:
+        lines.append(f"- [note] {_compact_value(warn, limit=260)}")
+
+    lines.append("")
+    if kind == "scope_shrinking":
+        lines.append(
+            "You removed previously declared protocols, operations, requirements (`FR-*`), or behaviors to make "
+            "checks pass. Restore the full scope and fix the failing traces or `runner.yaml` instead."
+        )
+    elif kind == "unilateral_exclusion":
+        lines.append(
+            "Do NOT unilaterally exclude discovered business operations in `boundary.exclude` or excuse behaviors via "
+            "`ledger/known-deviations.yaml` without human authorization. Either verify those business paths with "
+            "executable traces, or record an unchecked `- [ ] Exclude <operation>: <reason>?` item under "
+            "`## Open questions` in `spec.md` for human sign-off."
+        )
+    else:
+        lines.append(
+            "Every discovered business protocol, operation, and declared `FR-*` requirement must be covered by "
+            "at least one `BEH-*` behavior and executable trace in `corpus.jsonl` (or explicitly raised under "
+            "`## Open questions` in `spec.md` if human exclusion sign-off is required)."
+        )
+
+    signature = hashlib.sha256("|".join(sorted(sig_parts)).encode("utf-8")).hexdigest()[:16]
+    text = _truncate_utf8("\n".join(lines).rstrip() + "\n", max_bytes=max_bytes)
+    return FeedbackBundle(text=text, signature=signature, failed_checks=(kind,))

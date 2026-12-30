@@ -72,10 +72,20 @@ class GateReport:
     head: str | None
     features: tuple[str, ...]
     checks: tuple[GateCheckItem, ...] = field(default_factory=tuple)
+    coverage_complete: bool = True
+    coverage: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return bool(self.checks) and all(check.ok for check in self.checks)
+
+    @property
+    def tests_passed(self) -> bool:
+        test_checks = [
+            c for c in self.checks
+            if c.name.startswith(("check:", "frozen:", "holdout:"))
+        ]
+        return bool(test_checks) and all(c.ok for c in test_checks)
 
     @property
     def exit_code(self) -> int:
@@ -88,6 +98,8 @@ class GateReport:
             "base": self.base,
             "head": self.head,
             "ok": self.ok,
+            "tests_passed": self.tests_passed,
+            "coverage_complete": self.coverage_complete and self.ok,
             "exit_code": self.exit_code,
             "features": list(self.features),
             "summary": {
@@ -95,6 +107,7 @@ class GateReport:
                 "passed": passed,
                 "failed": len(self.checks) - passed,
             },
+            "coverage": dict(self.coverage),
             "checks": [check.to_dict() for check in self.checks],
         }
 
@@ -146,6 +159,21 @@ class DiscriminatingReport:
     ok: bool
     feature: str
     errors: tuple[str, ...]
+    raw: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.raw
+
+
+@dataclass(frozen=True)
+class CoverageCheckReport:
+    ok: bool
+    coverage_complete: bool
+    status: str
+    summary: dict[str, Any]
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    exclusions_requiring_signoff: tuple[str, ...]
     raw: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
@@ -359,6 +387,52 @@ class GateRunner:
             raise GateExecutionError(f"bp discover failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return proc.stdout
 
+    def discover_surface(self, root: str | Path, *, source: str | None = None) -> dict[str, Any]:
+        argv = ["discover", "--root", str(Path(root).resolve()), "--json"]
+        if source:
+            argv += ["--source", source]
+        proc = self._run_bp(argv)
+        if proc.returncode != 0:
+            raise GateExecutionError(
+                f"bp discover --json failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+        return self._parse_json(proc, "bp discover --json")
+
+    def coverage(
+        self,
+        root: str | Path,
+        *,
+        feature: str,
+        source: str | None = None,
+        required_frs: Sequence[str] = (),
+        discovered_surface: dict[str, Any] | None = None,
+        timeout_s: int = 120,
+    ) -> CoverageCheckReport:
+        argv = ["coverage", "--root", str(Path(root).resolve()), "--feature", feature, "--format", "json"]
+        if source:
+            argv += ["--source", source]
+        for fr in required_frs:
+            if fr:
+                argv += ["--required-fr", str(fr)]
+        if discovered_surface is not None:
+            argv += ["--discovered-surface-json", json.dumps(discovered_surface, ensure_ascii=False)]
+        proc = self._run_bp(argv, timeout_s=timeout_s)
+        if proc.returncode not in (0, 1):
+            raise GateExecutionError(
+                f"bp coverage failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+        data = self._parse_json(proc, "bp coverage")
+        return CoverageCheckReport(
+            ok=bool(data.get("ok", proc.returncode == 0)),
+            coverage_complete=bool(data.get("coverage_complete", False)),
+            status=str(data.get("status") or ""),
+            summary=dict(data.get("summary") or {}),
+            errors=tuple(str(x) for x in (data.get("errors") or ())),
+            warnings=tuple(str(x) for x in (data.get("warnings") or ())),
+            exclusions_requiring_signoff=tuple(str(x) for x in (data.get("exclusions_requiring_signoff") or ())),
+            raw=data,
+        )
+
     def freeze(
         self,
         root: str | Path,
@@ -489,4 +563,6 @@ class GateRunner:
             head=data.get("head"),
             features=tuple(str(f) for f in (data.get("features") or ())),
             checks=checks,
+            coverage_complete=bool(data.get("coverage_complete", True)),
+            coverage=dict(data.get("coverage") or {}),
         )

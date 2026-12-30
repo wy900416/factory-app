@@ -46,6 +46,16 @@ def _format_run_state(state: RunState) -> str:
         lines.append(f"feature: {state.feature_id}")
     if state.change_path:
         lines.append(f"change: {state.change_path}")
+    cov = state.metadata.get("coverage_summary")
+    if isinstance(cov, dict):
+        s = cov.get("summary") or {}
+        label = "complete" if cov.get("coverage_complete") else f"partial ({cov.get('status') or 'incomplete'})"
+        lines.append(
+            f"business_coverage: {label} "
+            f"(ops={s.get('business_operations_covered', 0)}/{s.get('business_operations_discovered', 0)}, "
+            f"excluded={s.get('business_operations_excluded', 0)}, "
+            f"reqs={s.get('requirements_covered', 0)}/{s.get('requirements_declared', 0)})"
+        )
     if state.delivery_ref:
         lines.append(f"delivery: {state.delivery_ref}")
     if state.escalation_reason:
@@ -135,7 +145,12 @@ def cmd_approve(args: argparse.Namespace) -> int:
     answers = parse_answers(args.answer)
     if not answers and not args.accept_chg:
         raise ValueError("pass --accept-chg and/or at least one --answer ID=VALUE")
-    state = Orchestrator(root, cfg).approve(args.run_id, answers=answers, accept_chg=args.accept_chg)
+    state = Orchestrator(root, cfg).approve(
+        args.run_id,
+        answers=answers,
+        accept_chg=args.accept_chg,
+        allow_exclusions=bool(args.allow_exclusions),
+    )
     _emit(state.to_dict(), as_json=args.json, text=_format_run_state(state))
     return 0
 
@@ -216,6 +231,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--config")
     p_approve.add_argument("--answer", action="append", default=[], metavar="ID=VALUE")
     p_approve.add_argument("--accept-chg", action="store_true")
+    p_approve.add_argument(
+        "--allow-exclusions",
+        action="store_true",
+        help="explicitly sign off on partial business coverage (excluded operations or known deviations)",
+    )
     p_approve.add_argument("--json", action="store_true")
     p_approve.set_defaults(func=cmd_approve)
 

@@ -24,7 +24,9 @@ from bpack.contracts import (
     trace_matrix,
 )
 from bpack.corpus import load_corpus
+from bpack.coverage import evaluate_coverage
 from bpack.discriminating import verify_discriminating
+from bpack.discovery import discover_business_surface
 from bpack.frozen import audit_suite_change, generate, load_suite, run_suite, strip_holdout_traces
 from bpack.gate import run_gate
 from bpack.protect import report as protection_report
@@ -136,7 +138,12 @@ def cmd_prompt(args) -> int:
 
 
 def cmd_discover(args) -> int:
-    _write(build_discover_prompt(args.feature, args.source), args.out, _root(args))
+    root = _root(args)
+    if args.json:
+        surface = discover_business_surface(root, args.source)
+        _write(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2) + "\n", args.out, root)
+        return 0
+    _write(build_discover_prompt(args.feature, args.source, root=root), args.out, root)
     return 0
 
 
@@ -228,6 +235,8 @@ def cmd_reconcile(args) -> int:
         declared_cli_commands=contract.implementation_commands,
         declared_routes=contract.implementation_routes,
         declared_topics=contract.implementation_topics,
+        workspace_root=root,
+        run_root=run_root,
     )
     rec = run_reconcile(
         boundary,
@@ -276,6 +285,29 @@ def cmd_check_discriminating(args) -> int:
         print(f"error: {err}", file=sys.stderr)
     print(f"discriminating {fdir.name}: {len(disc_errors)} error(s)")
     return 0 if not disc_errors else 1
+
+
+def cmd_coverage(args) -> int:
+    root = _root(args)
+    selector = args.feature
+    fdir = default_feature(root) if selector is None else resolve_feature(root, selector)
+    surface_override = (
+        _parse_json_arg(args.discovered_surface_json, label="--discovered-surface-json", expected_type=dict)
+        if args.discovered_surface_json is not None
+        else None
+    )
+    rep = evaluate_coverage(
+        root,
+        feature_id=fdir.name,
+        source_override=args.source,
+        required_frs=args.required_fr or (),
+        discovered_surface_override=surface_override,
+    )
+    if args.format == "json":
+        print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        sys.stdout.write(rep.to_markdown())
+    return 0 if rep.gate_ok else 1
 
 
 def cmd_freeze(args) -> int:
@@ -464,10 +496,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--out")
     p_pr.set_defaults(func=cmd_prompt)
 
-    p_disc = sub.add_parser("discover", help="emit brownfield discovery prompt")
-    p_disc.add_argument("--feature", required=True)
+    p_disc = sub.add_parser("discover", help="emit brownfield discovery prompt or surface JSON")
+    p_disc.add_argument("--feature", required=False, default="001-baseline")
     p_disc.add_argument("--source")
     p_disc.add_argument("--root", default=".")
+    p_disc.add_argument("--json", action="store_true", help="emit discovered BusinessSurface as JSON")
     p_disc.add_argument("--out")
     p_disc.set_defaults(func=cmd_discover)
 
@@ -503,6 +536,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc_chk.add_argument("--feature")
     p_disc_chk.add_argument("--format", choices=["text", "json"], default="text")
     p_disc_chk.set_defaults(func=cmd_check_discriminating)
+
+    p_cov = sub.add_parser("coverage", help="evaluate business behavior coverage completeness")
+    p_cov.add_argument("--root", default=".")
+    p_cov.add_argument("--feature")
+    p_cov.add_argument("--source")
+    p_cov.add_argument("--required-fr", action="append", default=[])
+    p_cov.add_argument("--discovered-surface-json")
+    p_cov.add_argument("--format", choices=["text", "json"], default="text")
+    p_cov.set_defaults(func=cmd_coverage)
 
     p_frz = sub.add_parser("freeze", help="freeze a feature's behavior contract into tests/frozen/")
     p_frz.add_argument("--root", default=".")
