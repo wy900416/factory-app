@@ -8,7 +8,7 @@ import stat
 import unittest
 from pathlib import Path
 
-from bpack.contracts import load_contract
+from bpack.contracts import build_discover_prompt, load_contract
 from bpack.discovery import discover_test_inventory
 from bpack.runner import _resolve_max_workers, apply_gradle_settings, ensure_contract_built
 from bpack.test_adapter import run_test_adapter
@@ -122,11 +122,25 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
             f"    (d2 / 'TEST-OrderIT.xml').write_text({_junit_xml('com.acme.OrderIT', 'fetchesOrder')!r}, encoding='utf-8')\n",
         )
 
-        inv = discover_test_inventory(repo, "services/order-app")
-        self.assertEqual(inv["build"]["build_tool"], "gradle")
-        self.assertEqual(inv["build"]["wrapper"], "./gradlew")
+        # Works identically whether --source points to subproject dir OR a Java source file inside it!
+        inv = discover_test_inventory(repo, "services/order-app/src/main/java/com/acme/OrderController.java")
+        bi = inv["build"]
+        self.assertEqual(bi["build_tool"], "gradle")
+        self.assertEqual(bi["wrapper"], "./gradlew")
+        self.assertEqual(bi["build_cwd"], ".")
+        self.assertEqual(bi["gradle_project_path"], ":services:order-app")
+        self.assertEqual(bi["suggested_build_cmd"], ["./gradlew", ":services:order-app:bootJar"])
+        self.assertEqual(bi["suggested_test_cmd"], ["./gradlew", ":services:order-app:test"])
+        self.assertEqual(bi["extra_test_tasks"], [":services:order-app:integrationTest"])
         inv_names = {c["name"] for c in inv["test_classes"]}
         self.assertEqual(inv_names, {"com.acme.OrderUnitTest", "com.acme.OrderIT"})
+
+        prompt = build_discover_prompt("001-order-app", "services/order-app", root=repo)
+        self.assertIn("Auto-Discovered Build, Wrapper & JUnit Report Settings", prompt)
+        self.assertIn(":services:order-app:bootJar", prompt)
+        self.assertIn(":services:order-app:test", prompt)
+        self.assertIn("createsOrder", prompt)
+        self.assertIn("fetchesOrder", prompt)
 
         self._write_boundary(
             repo,
@@ -221,8 +235,14 @@ class AdoptEfficiencyAndGradleTests(unittest.TestCase):
         )
 
         inv = discover_test_inventory(repo, "modules/billing")
-        self.assertEqual(inv["build"]["build_tool"], "maven")
-        self.assertEqual(inv["build"]["wrapper"], "./mvnw")
+        bi = inv["build"]
+        self.assertEqual(bi["build_tool"], "maven")
+        self.assertEqual(bi["wrapper"], "./mvnw")
+        self.assertEqual(bi["build_cwd"], ".")
+        self.assertEqual(bi["suggested_build_cmd"], ["./mvnw", "-B", "-pl", "modules/billing", "-am", "-DskipTests", "package"])
+        self.assertEqual(bi["suggested_test_cmd"], ["./mvnw", "-B", "-pl", "modules/billing", "test"])
+        self.assertEqual(bi["suggested_source"], "target/billing-1.0.jar")
+        self.assertEqual(bi["junit_report_dirs"], ["target/surefire-reports", "target/failsafe-reports"])
 
         self._write_boundary(repo, "billing", [{"protocol": "http", "operations": ["GET /invoices"], "auth": "none"}])
         fdir = repo / "specs" / "001-billing"

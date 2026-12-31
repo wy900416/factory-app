@@ -192,6 +192,30 @@ def _detect_extra_gradle_test_tasks(build_text: str) -> list[str]:
     return found
 
 
+def _infer_module_root(workspace_root: Path, target_path: Path) -> Path:
+    """Walk up from a file/artifact path to the enclosing Gradle/Maven/Python module directory."""
+    ws = workspace_root.resolve()
+    if target_path.is_dir():
+        return target_path.resolve()
+    cur = target_path.parent
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    cur = cur.resolve()
+    while True:
+        if any((cur / marker).exists() for marker in ("pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "package.json")):
+            return cur
+        if cur.name in ("target", "build", "dist", "out") and cur.parent != cur:
+            return cur.parent
+        if cur == ws or cur.parent == cur:
+            break
+        try:
+            cur.relative_to(ws)
+        except ValueError:
+            break
+        cur = cur.parent
+    return target_path.parent.resolve() if target_path.parent.exists() else ws
+
+
 def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str, Any]:
     """Deterministically discover build tool, wrapper, tasks, runnable JARs, and JUnit XML dirs."""
     ws = workspace_root.resolve()
@@ -229,6 +253,18 @@ def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str
                     mod_script_text += "\n" + fpath.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     pass
+        root_script_text = ""
+        for fname in ("build.gradle", "build.gradle.kts"):
+            fpath = ws / fname
+            if fpath.is_file() and fpath != mod / fname:
+                try:
+                    root_script_text += "\n" + fpath.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
+        combined_text = mod_script_text + "\n" + root_script_text
+        is_spring_boot = "org.springframework.boot" in combined_text or "bootJar" in combined_text
+        base_jar_task = "bootJar" if is_spring_boot else "assemble"
+
         found_wrap = _find_wrapper_dir(mod, ws, ("gradlew", "gradlew.bat"))
         if found_wrap is not None:
             wrapper_dir, wrap_name = found_wrap
@@ -247,11 +283,18 @@ def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str
             build_cwd = rel_mod
             wrapper = "gradle"
             gradle_project_path = ""
+
+        jar_task = f"{gradle_project_path}:{base_jar_task}" if gradle_project_path else base_jar_task
         test_task = f"{gradle_project_path}:test" if gradle_project_path else "test"
+        suggested_build_cmd = (
+            [wrapper, jar_task, "-x", "test"] if base_jar_task == "assemble" else [wrapper, jar_task]
+        )
         extra_test_tasks = [
             f"{gradle_project_path}:{t}" if gradle_project_path else t
             for t in _detect_extra_gradle_test_tasks(mod_script_text)
         ]
+        jars = [_rel_posix_safe(p, mod) for p in discover_runnable_jars(mod, build_dir_name)]
+        suggested_source = jars[0] if jars else f"{build_dir_name}/libs/*.jar"
         results_base = mod / build_dir_name / "test-results"
         junit_report_dirs = (
             [_rel_posix_safe(sub, mod) for sub in sorted(results_base.iterdir()) if sub.is_dir() and any(sub.rglob("*.xml"))]
@@ -266,7 +309,10 @@ def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str
             "test_cwd": build_cwd,
             "gradle_project_path": gradle_project_path,
             "build_dir": build_dir_name,
+            "suggested_build_cmd": suggested_build_cmd,
             "suggested_test_cmd": [wrapper, test_task],
+            "artifact_candidates": jars,
+            "suggested_source": suggested_source,
             "junit_report_dirs": junit_report_dirs,
         }
         if extra_test_tasks:
@@ -275,8 +321,38 @@ def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str
 
     if build_tool == "maven":
         found_wrap = _find_wrapper_dir(mod, ws, ("mvnw", "mvnw.cmd"))
-        wrapper = f"./{found_wrap[1]}" if found_wrap is not None else "mvn"
-        build_cwd = _rel_posix_safe(found_wrap[0], ws) if found_wrap is not None else rel_mod
+        if found_wrap is not None:
+            wrapper_dir, wrap_name = found_wrap
+            if wrapper_dir == mod:
+                wrapper = f"./{wrap_name}"
+                build_cwd = rel_mod
+                suggested_build_cmd = [wrapper, "-B", "-DskipTests", "package"]
+                suggested_test_cmd = [wrapper, "-B", "test"]
+            elif (wrapper_dir / "pom.xml").is_file():
+                wrapper = f"./{wrap_name}"
+                build_cwd = _rel_posix_safe(wrapper_dir, ws)
+                sub_rel = mod.relative_to(wrapper_dir).as_posix()
+                suggested_build_cmd = [wrapper, "-B", "-pl", sub_rel, "-am", "-DskipTests", "package"]
+                suggested_test_cmd = [wrapper, "-B", "-pl", sub_rel, "test"]
+            else:
+                wrapper = os.path.relpath(wrapper_dir / wrap_name, mod).replace("\\", "/")
+                build_cwd = rel_mod
+                suggested_build_cmd = [wrapper, "-B", "-DskipTests", "package"]
+                suggested_test_cmd = [wrapper, "-B", "test"]
+        else:
+            wrapper = "mvn"
+            if mod != ws and (ws / "pom.xml").is_file():
+                build_cwd = "."
+                sub_rel = mod.relative_to(ws).as_posix()
+                suggested_build_cmd = ["mvn", "-B", "-pl", sub_rel, "-am", "-DskipTests", "package"]
+                suggested_test_cmd = ["mvn", "-B", "-pl", sub_rel, "test"]
+            else:
+                build_cwd = rel_mod
+                suggested_build_cmd = ["mvn", "-B", "-DskipTests", "package"]
+                suggested_test_cmd = ["mvn", "-B", "test"]
+
+        jars = [_rel_posix_safe(p, mod) for p in discover_runnable_jars(mod, "build")]
+        suggested_source = jars[0] if jars else "target/*.jar"
         junit_report_dirs = [
             d for d in ("target/surefire-reports", "target/failsafe-reports") if (mod / d).is_dir()
         ] or ["target/surefire-reports", "target/failsafe-reports"]
@@ -287,7 +363,10 @@ def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str
             "build_cwd": build_cwd,
             "test_cwd": build_cwd,
             "build_dir": "target",
-            "suggested_test_cmd": [wrapper, "-B", "test"],
+            "suggested_build_cmd": suggested_build_cmd,
+            "suggested_test_cmd": suggested_test_cmd,
+            "artifact_candidates": jars,
+            "suggested_source": suggested_source,
             "junit_report_dirs": junit_report_dirs,
         }
 
@@ -363,10 +442,7 @@ def discover_test_inventory(root: str | Path, source: str | Path | None = None) 
     if source:
         cand = Path(source).expanduser()
         cand = cand.resolve() if cand.is_absolute() else (ws / cand).resolve()
-        if cand.is_dir():
-            scan_root = cand
-        elif cand.is_file():
-            scan_root = cand.parent
+        scan_root = _infer_module_root(ws, cand)
 
     test_classes: list[dict[str, Any]] = []
     for dirpath, dirnames, filenames in os.walk(scan_root):

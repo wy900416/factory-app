@@ -17,8 +17,8 @@ Proposed change scope: `changes/{{CHANGE_ID}}.yaml`
 - **Do NOT modify implementation source files.** Any edit outside `specs/`, `corpus/`, `changes/`, `ledger/`, or `.github/` will be reverted.
 - **Do NOT commit to git.**
 - For `behaviors.yaml`:
-  - Trace-verified behaviors reference trace IDs in `corpus.jsonl` via `examples: [TR-...]`.
-  - Integration-test-adapter behaviors declare `verifier: test-adapter`, `tests: ["ClassName#methodName"]` (or `"path/test_file.py::test_name"`), and `operation` / `operations` anchored in genuine assertions.
+  - Project-test-verified behaviors declare `evidence: {kind: test, tests: ["com.acme.FooTest"]}` (or `ClassName#methodName` selectors from the discovered test inventory) and optional `tag: "BEH-..."`.
+  - Protocol-trace behaviors declare `evidence: {kind: trace, examples: [TR-...]}` referencing trace IDs in `corpus.jsonl`.
 - For `runner.yaml`: keep deterministic `root`, `build`, `build_cwd`, `source`, `interpreter`, `test_cwd`, `test_command`, and optional `gradle_max_workers` / `gradle_no_daemon` / `max_workers` consistent with the inventory above.
 - Keep `changes/{{CHANGE_ID}}.yaml` valid with mandatory keys `change: {{CHANGE_ID}}`, `pack: <pack>@<version>`, `boundary: <system>@<version>`, `behaviors: [BEH-...]`, and **`status: proposed`**, and record confirmed legacy bugs in `ledger/known-deviations.yaml` instead of blessing defects as desired behavior.
 {{FEEDBACK}}
