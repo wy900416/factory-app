@@ -1,9 +1,7 @@
-# factory-app configuration example
+# factory-app v2 configuration example
 # Copy to <target-repo>/factory.yaml (or generate with `factory init`).
 
 owner: tony
-# Optional: path to an external read-only bpack checkout. When null, uses the
-# installed trusted `bpack` package inside an isolated `python -I` subprocess.
 bp_home: null
 bp_commit: null
 bp_pin_strict: false
@@ -12,18 +10,9 @@ integration_branch: factory/integration
 deliver: branch        # pr | branch | local-commit
 
 drivers:
+  recon: copilot-headless     # optional fast/lightweight read-only pre-analysis sub-agent driver
   contract: copilot-headless
   coding: copilot-headless
-  # Optional per-driver overrides (executable, command, prompt_mode, extra_args, model, debug, etc.)
-  # Example wrapper for copilot-headless:
-  # options:
-  #   copilot-headless:
-  #     command: ["my-copilot-wrapper", "run", "--"]
-  #     # Or full template with placeholders ({prompt}, {prompt_file}, {workdir}, {model}):
-  #     # command: ["my-copilot-wrapper", "--prompt-file", "{prompt_file}", "--cwd", "{workdir}"]
-  #     prompt_mode: arg   # arg | stdin
-  #     extra_args: []
-  #     debug: true
   options: {}
 
 budgets:
@@ -34,10 +23,16 @@ budgets:
   stuck_repeat_limit: 3
 
 policy:
-  auto_approve_additive: false
-  sandbox: none        # none | bwrap (bwrap fails closed if unavailable)
+  pre_analyze: true
+  recon_max_workers: 3
   protected_extra: []
+  tier1_extra: []
+  tier2_paths: ["src/test", "test", "tests"]
+  skeleton_max_lines: 200
+  skeleton_max_files: 10
+  sandbox_runner: []
   env_allowlist: []
-  holdout: false       # optional private holdout trace enforcement
-  require_holdout: false
   verify_discriminating: true
+  gradle_max_workers: null
+  gradle_no_daemon: false
+  runner_max_workers: null

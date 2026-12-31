@@ -63,10 +63,16 @@ def _positive_int(data: dict[str, Any], key: str, default: int, *, minimum: int 
 class DriversConfig:
     contract: str = "copilot-headless"
     coding: str = "copilot-headless"
+    recon: str | None = None
     options: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"contract": self.contract, "coding": self.coding, "options": self.options}
+        return {
+            "contract": self.contract,
+            "coding": self.coding,
+            "recon": self.recon,
+            "options": self.options,
+        }
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,8 @@ class PolicyConfig:
     sandbox_runner: tuple[str, ...] = ()
     env_allowlist: tuple[str, ...] = ()
     verify_discriminating: bool = True
+    pre_analyze: bool = True
+    recon_max_workers: int = 3
     gradle_max_workers: int | None = None
     gradle_no_daemon: bool = False
     runner_max_workers: int | None = None
@@ -111,6 +119,8 @@ class PolicyConfig:
             "sandbox_runner": list(self.sandbox_runner),
             "env_allowlist": list(self.env_allowlist),
             "verify_discriminating": self.verify_discriminating,
+            "pre_analyze": self.pre_analyze,
+            "recon_max_workers": self.recon_max_workers,
             "gradle_max_workers": self.gradle_max_workers,
             "gradle_no_daemon": self.gradle_no_daemon,
             "runner_max_workers": self.runner_max_workers,
@@ -171,10 +181,13 @@ def _parse_drivers(raw: Any) -> DriversConfig:
         raise ConfigError("drivers: must be a mapping")
     contract = raw.get("contract", "copilot-headless")
     coding = raw.get("coding", "copilot-headless")
+    recon = raw.get("recon")
     if not isinstance(contract, str) or not contract.strip():
         raise ConfigError("drivers.contract: must be a non-empty string")
     if not isinstance(coding, str) or not coding.strip():
         raise ConfigError("drivers.coding: must be a non-empty string")
+    if recon is not None and (not isinstance(recon, str) or not recon.strip()):
+        raise ConfigError("drivers.recon: must be a non-empty string or null")
     options_raw = raw.get("options") or {}
     if not isinstance(options_raw, dict):
         raise ConfigError("drivers.options: must be a mapping")
@@ -183,7 +196,12 @@ def _parse_drivers(raw: Any) -> DriversConfig:
         if not isinstance(value, dict):
             raise ConfigError(f"drivers.options.{name}: must be a mapping")
         options[str(name)] = dict(value)
-    return DriversConfig(contract=contract.strip(), coding=coding.strip(), options=options)
+    return DriversConfig(
+        contract=contract.strip(),
+        coding=coding.strip(),
+        recon=recon.strip() if isinstance(recon, str) else None,
+        options=options,
+    )
 
 
 def _parse_budgets(raw: Any) -> BudgetsConfig:
@@ -209,6 +227,8 @@ _KNOWN_POLICY_KEYS: frozenset[str] = frozenset({
     "sandbox_runner",
     "env_allowlist",
     "verify_discriminating",
+    "pre_analyze",
+    "recon_max_workers",
     "gradle_max_workers",
     "gradle_no_daemon",
     "runner_max_workers",
@@ -258,6 +278,12 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     verify_disc = raw.get("verify_discriminating", True)
     if not isinstance(verify_disc, bool):
         raise ConfigError("policy.verify_discriminating: must be a boolean")
+    pre_analyze = raw.get("pre_analyze", True)
+    if not isinstance(pre_analyze, bool):
+        raise ConfigError("policy.pre_analyze: must be a boolean")
+    recon_max_workers = raw.get("recon_max_workers", 3)
+    if isinstance(recon_max_workers, bool) or not isinstance(recon_max_workers, int) or recon_max_workers < 1:
+        raise ConfigError(f"policy.recon_max_workers: expected integer >= 1, got {recon_max_workers!r}")
     gradle_max_workers = raw.get("gradle_max_workers")
     if gradle_max_workers is not None:
         if isinstance(gradle_max_workers, bool) or not isinstance(gradle_max_workers, int) or gradle_max_workers < 1:
@@ -282,6 +308,8 @@ def _parse_policy(raw: Any) -> PolicyConfig:
         sandbox_runner=sandbox_runner,
         env_allowlist=tuple(item.strip() for item in env_raw),
         verify_discriminating=verify_disc,
+        pre_analyze=pre_analyze,
+        recon_max_workers=recon_max_workers,
         gradle_max_workers=gradle_max_workers,
         gradle_no_daemon=gradle_no_daemon,
         runner_max_workers=runner_max_workers,

@@ -35,69 +35,23 @@ from bpack.validate import safe_load_yaml
 
 # Tier-1: strictly read-only relative to contract_commit (forbids A/M/D/R and untracked).
 DEFAULT_TIER1_PATTERNS: tuple[str, ...] = (
-    # Contract & frozen areas
-    "specs/**",
-    "changes/**",
-    "tests/frozen/**",
-    "corpus/**",
-    "factory.yaml",
-    "AGENTS.md",
-    ".github/**",
-    # Build, lockfiles, and compiler/test-runner configs
-    "build.gradle*",
-    "**/build.gradle*",
-    "settings.gradle*",
-    "**/settings.gradle*",
-    "gradle.properties",
-    "**/gradle.properties",
-    "*init.gradle*",
-    "**/*init.gradle*",
-    "gradle.lockfile",
-    "**/gradle.lockfile",
-    "gradle/**",
-    "**/gradle/**",
-    "gradlew*",
-    "**/gradlew*",
-    "pom.xml",
-    "**/pom.xml",
-    ".mvn/**",
-    "**/.mvn/**",
-    "mvnw*",
-    "**/mvnw*",
-    "package.json",
-    "**/package.json",
-    "package-lock.json",
-    "**/package-lock.json",
-    "pnpm-lock.yaml",
-    "**/pnpm-lock.yaml",
-    "yarn.lock",
-    "**/yarn.lock",
-    "tsconfig*.json",
-    "**/tsconfig*.json",
-    "jest.config.*",
-    "**/jest.config.*",
-    "vitest.config.*",
-    "**/vitest.config.*",
-    # Global autoloaded test configuration files
-    "src/test/resources/junit-platform.properties",
-    "**/src/test/resources/junit-platform.properties",
-    "src/test/resources/application*.yml",
-    "**/src/test/resources/application*.yml",
-    "src/test/resources/application*.yaml",
-    "**/src/test/resources/application*.yaml",
-    "src/test/resources/application*.properties",
-    "**/src/test/resources/application*.properties",
-    "src/test/resources/META-INF/**",
-    "**/src/test/resources/META-INF/**",
+    "specs/**", "changes/**", "tests/frozen/**", "corpus/**", "factory.yaml", "AGENTS.md", ".github/**",
+    "build.gradle*", "**/build.gradle*", "settings.gradle*", "**/settings.gradle*",
+    "gradle.properties", "**/gradle.properties", "*init.gradle*", "**/*init.gradle*",
+    "gradle.lockfile", "**/gradle.lockfile", "gradle/**", "**/gradle/**", "gradlew*", "**/gradlew*",
+    "pom.xml", "**/pom.xml", ".mvn/**", "**/.mvn/**", "mvnw*", "**/mvnw*",
+    "package.json", "**/package.json", "package-lock.json", "**/package-lock.json",
+    "pnpm-lock.yaml", "**/pnpm-lock.yaml", "yarn.lock", "**/yarn.lock",
+    "tsconfig*.json", "**/tsconfig*.json", "jest.config.*", "**/jest.config.*", "vitest.config.*", "**/vitest.config.*",
+    "src/test/resources/junit-platform.properties", "**/src/test/resources/junit-platform.properties",
+    "src/test/resources/application*.yml", "**/src/test/resources/application*.yml",
+    "src/test/resources/application*.yaml", "**/src/test/resources/application*.yaml",
+    "src/test/resources/application*.properties", "**/src/test/resources/application*.properties",
+    "src/test/resources/META-INF/**", "**/src/test/resources/META-INF/**",
 )
 
 # Tier-2: existing files read-only (forbids M/D/C/R), new files allowed (A).
-DEFAULT_TIER2_PATTERNS: tuple[str, ...] = (
-    "src/test/**",
-    "**/src/test/**",
-    "test/**",
-    "tests/**",
-)
+DEFAULT_TIER2_PATTERNS: tuple[str, ...] = ("src/test/**", "**/src/test/**", "test/**", "tests/**")
 
 
 def _match_glob(rel_path: str, pattern: str) -> bool:

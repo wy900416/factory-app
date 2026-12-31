@@ -12,7 +12,7 @@ from typing import Any, Callable, Literal, Protocol, Sequence
 
 from factory.config import DEFAULT_ENV_ALLOWLIST
 
-Role = Literal["contract", "coding"]
+Role = Literal["recon", "contract", "coding"]
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,25 @@ def filter_env(
     if extra_env:
         filtered.update(extra_env)
     return filtered
+
+
+def read_result_output(result: AgentResult) -> str:
+    """Return full stdout from `result.transcript_path` when available, falling back to `result.summary`."""
+    tp = result.transcript_path
+    if tp is not None and tp.is_file():
+        try:
+            raw = tp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return result.summary
+        marker = "\n## stdout\n"
+        if marker in raw:
+            body = raw.split(marker, 1)[1]
+            end_marker = "\n\n## stderr\n"
+            if end_marker in body:
+                body = body.split(end_marker, 1)[0]
+            if body.strip():
+                return body.strip()
+    return result.summary
 
 
 def _default_transcript_path(task: AgentTask) -> Path:

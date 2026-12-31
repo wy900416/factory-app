@@ -11,6 +11,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
+from factory.adopt import format_pre_analysis_brief, run_adopt_pre_analysis
 from factory.config import FactoryConfig
 from factory.drivers import AgentDriver, AgentTask, ToolPolicy, create_driver
 from factory.escalation import (
@@ -217,6 +218,7 @@ class Orchestrator:
         workspace: WorkspaceManager | None = None,
         contract_driver: AgentDriver | None = None,
         coding_driver: AgentDriver | None = None,
+        recon_driver: AgentDriver | None = None,
         on_progress: Callable[[str], None] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).expanduser().resolve()
@@ -239,6 +241,7 @@ class Orchestrator:
         )
         self._contract_driver = contract_driver
         self._coding_driver = coding_driver
+        self._recon_driver = recon_driver
         self._on_progress = on_progress
 
     def _emit_progress(self, message: str) -> None:
@@ -254,6 +257,18 @@ class Orchestrator:
         if self._coding_driver is None:
             self._coding_driver = create_driver(self.config.drivers.coding, self.config)
         return self._coding_driver
+
+    def _get_recon_driver(self) -> AgentDriver | None:
+        if not self.config.policy.pre_analyze:
+            return None
+        if self._recon_driver is not None:
+            return self._recon_driver
+        if self.config.drivers.recon:
+            self._recon_driver = create_driver(self.config.drivers.recon, self.config)
+            return self._recon_driver
+        if self._contract_driver is None and self.config.drivers.contract in ("copilot-headless", "grok-headless"):
+            return self._get_contract_driver()
+        return None
 
     def _log(self, state: RunState, event: str, data: dict[str, Any] | None = None) -> None:
         self.store.append_event(state.run_id, event, stage=state.stage, data=data)
@@ -691,12 +706,50 @@ class Orchestrator:
                 pass
         return "\n".join(lines) + "\n"
 
+    def _ensure_pre_analysis_brief(self, state: RunState, wt: Path) -> str:
+        cache_path = self.store.run_dir(state.run_id) / "pre-analysis.json"
+        if cache_path.is_file():
+            try:
+                return format_pre_analysis_brief(json.loads(cache_path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                return ""
+        recon_drv = self._get_recon_driver()
+        if recon_drv is None:
+            return ""
+        self._emit_progress(f"running pre-analysis small agents (driver='{recon_drv.name}')...")
+        pre = run_adopt_pre_analysis(
+            wt,
+            recon_drv,
+            source=state.source_path,
+            cache_path=cache_path,
+            transcript_dir=self.store.run_dir(state.run_id) / "transcripts",
+            timeout_s=min(self.config.budgets.agent_timeout_s, 300),
+            max_workers=self.config.policy.recon_max_workers,
+            masked_paths=self.store.masked_paths_for_agent(),
+            env_allowlist=self.config.env_allowlist,
+            on_progress=self._emit_progress if self._on_progress is not None else None,
+        )
+        # Mechanically revert any unauthorized file edits if a driver ignored read-only policy.
+        self.ws.check_and_revert_adopt_source(wt, state.base_commit or "HEAD")
+        self._log(
+            state,
+            "adopt_pre_analysis",
+            {
+                "driver": recon_drv.name,
+                "behaviors": len(pre.get("behaviors") or ()),
+                "gaps": len(pre.get("gaps") or ()),
+                "warnings": list(pre.get("warnings") or ()),
+            },
+        )
+        return format_pre_analysis_brief(pre)
+
     def _run_adopt_contract_loop(self, state: RunState, wt: Path) -> RunState:
         assert state.feature_id is not None and state.source_path is not None
         change_id = str(state.metadata.get("change_id") or _next_change_id(wt))
         feedback = str(state.metadata.get("contract_feedback") or "")
         driver = self._get_contract_driver()
         max_attempts = self.config.budgets.contract_attempts + self._budget_ext(state)
+        pre_brief = self._ensure_pre_analysis_brief(state, wt)
 
         while state.contract_attempts < max_attempts:
             state.contract_attempts += 1
@@ -709,6 +762,8 @@ class Orchestrator:
             combined_feedback = f"{feedback}{answers_block}"
             if attempt >= 2 and _has_existing_contract_draft(wt, state.feature_id):
                 established_scope = self._format_established_scope_markdown(wt, state.feature_id, state)
+                if pre_brief:
+                    established_scope = f"{established_scope}\n{pre_brief}"
                 prompt = render_prompt(
                     "adopt_repair.md",
                     {
@@ -722,6 +777,8 @@ class Orchestrator:
                 )
             else:
                 discover_prompt = self.gate.discover(wt, state.feature_id, source=state.source_path)
+                if pre_brief:
+                    discover_prompt = f"{pre_brief}\n{discover_prompt}"
                 prompt = render_prompt(
                     "adopt.md",
                     {

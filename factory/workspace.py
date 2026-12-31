@@ -21,40 +21,21 @@ ADOPT_ALLOWED_PREFIXES: tuple[str, ...] = ("specs/", "corpus/", "changes/", "led
 CHG_FILENAME_RE = re.compile(r"^CHG-[A-Za-z0-9._-]+\.ya?ml$")
 
 DEFAULT_TIER1_PATTERNS: tuple[str, ...] = (
-    "specs/**", "changes/**", "tests/frozen/**", "corpus/**",
-    "factory.yaml", "AGENTS.md", ".github/**",
-    "build.gradle*", "**/build.gradle*",
-    "settings.gradle*", "**/settings.gradle*",
-    "gradle.properties", "**/gradle.properties",
-    "*init.gradle*", "**/*init.gradle*",
-    "gradle.lockfile", "**/gradle.lockfile",
-    "gradle/**", "**/gradle/**",
-    "gradlew*", "**/gradlew*",
-    "pom.xml", "**/pom.xml",
-    ".mvn/**", "**/.mvn/**",
-    "mvnw*", "**/mvnw*",
-    "package.json", "**/package.json",
-    "package-lock.json", "**/package-lock.json",
-    "pnpm-lock.yaml", "**/pnpm-lock.yaml",
-    "yarn.lock", "**/yarn.lock",
-    "tsconfig*.json", "**/tsconfig*.json",
-    "jest.config.*", "**/jest.config.*",
-    "vitest.config.*", "**/vitest.config.*",
-    "src/test/resources/junit-platform.properties",
-    "**/src/test/resources/junit-platform.properties",
-    "src/test/resources/application*.yml",
-    "**/src/test/resources/application*.yml",
-    "src/test/resources/application*.yaml",
-    "**/src/test/resources/application*.yaml",
-    "src/test/resources/application*.properties",
-    "**/src/test/resources/application*.properties",
-    "src/test/resources/META-INF/**",
-    "**/src/test/resources/META-INF/**",
+    "specs/**", "changes/**", "tests/frozen/**", "corpus/**", "factory.yaml", "AGENTS.md", ".github/**",
+    "build.gradle*", "**/build.gradle*", "settings.gradle*", "**/settings.gradle*",
+    "gradle.properties", "**/gradle.properties", "*init.gradle*", "**/*init.gradle*",
+    "gradle.lockfile", "**/gradle.lockfile", "gradle/**", "**/gradle/**", "gradlew*", "**/gradlew*",
+    "pom.xml", "**/pom.xml", ".mvn/**", "**/.mvn/**", "mvnw*", "**/mvnw*",
+    "package.json", "**/package.json", "package-lock.json", "**/package-lock.json",
+    "pnpm-lock.yaml", "**/pnpm-lock.yaml", "yarn.lock", "**/yarn.lock",
+    "tsconfig*.json", "**/tsconfig*.json", "jest.config.*", "**/jest.config.*", "vitest.config.*", "**/vitest.config.*",
+    "src/test/resources/junit-platform.properties", "**/src/test/resources/junit-platform.properties",
+    "src/test/resources/application*.yml", "**/src/test/resources/application*.yml",
+    "src/test/resources/application*.yaml", "**/src/test/resources/application*.yaml",
+    "src/test/resources/application*.properties", "**/src/test/resources/application*.properties",
+    "src/test/resources/META-INF/**", "**/src/test/resources/META-INF/**",
 )
-
-DEFAULT_TIER2_PATTERNS: tuple[str, ...] = (
-    "src/test/**", "**/src/test/**", "test/**", "tests/**",
-)
+DEFAULT_TIER2_PATTERNS: tuple[str, ...] = ("src/test/**", "**/src/test/**", "test/**", "tests/**")
 
 
 def _match_tier_glob(rel_path: str, pattern: str) -> bool:
