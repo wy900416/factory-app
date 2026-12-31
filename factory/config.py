@@ -316,6 +316,19 @@ def _parse_policy(raw: Any) -> PolicyConfig:
     )
 
 
+_KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset({
+    "owner",
+    "bp_home",
+    "bp_commit",
+    "bp_pin_strict",
+    "integration_branch",
+    "deliver",
+    "drivers",
+    "budgets",
+    "policy",
+})
+
+
 def load_config(repo_root: str | Path, config_path: str | Path | None = None) -> FactoryConfig:
     root = Path(repo_root).expanduser().resolve()
     path = Path(config_path).expanduser().resolve() if config_path else root / "factory.yaml"
@@ -327,6 +340,9 @@ def load_config(repo_root: str | Path, config_path: str | Path | None = None) ->
         raise ConfigError(f"{path}: failed to load YAML ({exc})") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: document must be a mapping")
+    unknown_top = sorted(set(str(k) for k in raw) - _KNOWN_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ConfigError(f"{path}: unknown or removed v1 top-level option(s): {', '.join(unknown_top)}")
 
     owner = raw.get("owner")
     if not isinstance(owner, str) or not owner.strip():
@@ -397,6 +413,7 @@ def init_config_file(
     integration_branch: str = "factory/integration",
     contract_driver: str = "copilot-headless",
     coding_driver: str = "copilot-headless",
+    recon_driver: str | None = "copilot-headless",
     force: bool = False,
 ) -> Path:
     root = Path(repo_root).expanduser().resolve()
@@ -421,6 +438,7 @@ def init_config_file(
         "drivers": {
             "contract": contract_driver,
             "coding": coding_driver,
+            "recon": recon_driver,
             "options": {},
         },
         "budgets": {
@@ -434,9 +452,16 @@ def init_config_file(
             "protected_extra": [],
             "env_allowlist": [],
             "verify_discriminating": True,
+            "pre_analyze": True,
+            "recon_max_workers": 3,
             "gradle_max_workers": None,
             "gradle_no_daemon": False,
             "runner_max_workers": None,
+            "tier1_extra": [],
+            "tier2_paths": ["src/test", "test", "tests"],
+            "skeleton_max_lines": 200,
+            "skeleton_max_files": 10,
+            "sandbox_runner": [],
         },
     }
     target.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")

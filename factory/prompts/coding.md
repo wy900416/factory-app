@@ -5,8 +5,9 @@ Feature: `{{FEATURE_ID}}`
 
 ## Goal
 
-Implement the contract for `{{FEATURE_ID}}` so that the isolated `bp gate`
-(`check` + `reconcile` + frozen suites) passes with zero regressions.
+Implement the contract for `{{FEATURE_ID}}` so that the isolated `bp gate --mode merge`
+(`protect` Tier-1/Tier-2 guardrails + `contract-check` + `check` + `frozen` suites + `test-adapter`)
+passes with zero regressions.
 
 ## Contract Summary
 
@@ -18,11 +19,9 @@ Implement the contract for `{{FEATURE_ID}}` so that the isolated `bp gate`
 
 ## Role Constraints (Strictly Enforced)
 
-1. **Do NOT touch protected paths** (`{{PROTECTED_PATHS}}`). Any modification,
-   untracked/ignored file inside protected paths, or history rewrite will
-   **abort and completely roll back** this attempt.
-2. Read `specs/{{FEATURE_ID}}/` (`behaviors.yaml`, `corpus.jsonl`, `runner.yaml`)
+1. **Do NOT touch Tier-1 protected paths** (`{{PROTECTED_PATHS}}`, build/test runner configs, and contract-mapped test files recorded in `tests/frozen/manifest.json`). Any Tier-1 modification, untracked file, or history rewrite will **abort and completely roll back** this attempt.
+2. **Tier-2 existing tests are read-only by default**: you may add new unit/helper test files (`A`), but modifying or deleting an existing Tier-2 test (`M`/`D`/`R`) without an approved CHG exemption will pause the run with `TEST_CONFLICT` for human review.
+3. Read `specs/{{FEATURE_ID}}/` (`behaviors.yaml`, `corpus.jsonl`, `runner.yaml`)
    and `specs/systems/` carefully, and preserve all existing frozen contracts.
-3. Do NOT special-case or hard-code trace inputs; implement the general behavior.
-4. Do NOT introduce undeclared CLI commands, HTTP routes, or Kafka topics.
+4. Do NOT special-case or hard-code trace inputs; implement the general behavior.
 {{FEEDBACK}}

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from bpack.check import evaluate_check
-from bpack.classify import ChangeError, ClassificationError, DeviationError
+from bpack.classify import ChangeError, ClassificationError, DeviationError, change_from_dict
 from bpack.compare import ComparatorError
 from bpack.contracts import (
     ContractError,
@@ -303,25 +303,40 @@ def evaluate_contract_red_suite(
         errors.append("report_fresh=False (stale report)")
     if not suite_rep.executed_cases:
         errors.append("0 executed test cases (fail-closed)")
-    if suite_rep.passed > 0:
-        errors.append(f"contract-red requires passed == 0, got {suite_rep.passed} (false green)")
-    if suite_rep.skipped > 0:
-        errors.append(f"contract-red requires skipped == 0, got {suite_rep.skipped}")
 
     if required_cases:
+        req_set = set(required_cases)
         executed_set = set(suite_rep.executed_cases)
         missing = [cid for cid in required_cases if cid not in executed_set]
         if missing:
             errors.append(f"missing {len(missing)} mapped test case(s): {missing[0]}")
+        target_cases = [c for c in suite_rep.cases if c.case_id in req_set]
+        target_passed = sum(1 for c in target_cases if c.status == "passed")
+        target_skipped = sum(1 for c in target_cases if c.status == "skipped")
+        target_red = [c for c in target_cases if c.status in ("failed", "error")]
+        if target_passed > 0:
+            errors.append(
+                f"contract-red requires passed == 0 on target mapped test(s), got {target_passed} (false green)"
+            )
+        if target_skipped > 0:
+            errors.append(f"contract-red requires skipped == 0 on target mapped test(s), got {target_skipped}")
+        if not missing and not target_red and target_passed == 0 and target_skipped == 0:
+            errors.append("contract-red target mapped test(s) did not record a red failure")
+        cases_to_check_exc = target_red
+    else:
+        if suite_rep.passed > 0:
+            errors.append(f"contract-red requires passed == 0, got {suite_rep.passed} (false green)")
+        if suite_rep.skipped > 0:
+            errors.append(f"contract-red requires skipped == 0, got {suite_rep.skipped}")
+        cases_to_check_exc = [c for c in suite_rep.cases if c.status in ("failed", "error")]
 
-    for c in suite_rep.cases:
-        if c.status in ("failed", "error"):
-            short_exc = c.short_exception_type()
-            if not short_exc or short_exc not in CONTRACT_RED_ALLOWED_EXCEPTIONS:
-                errors.append(
-                    f"{c.case_id}: disallowed failure exception {c.exception_type!r} "
-                    f"(allowed: {sorted(CONTRACT_RED_ALLOWED_EXCEPTIONS)})"
-                )
+    for c in cases_to_check_exc:
+        short_exc = c.short_exception_type()
+        if not short_exc or short_exc not in CONTRACT_RED_ALLOWED_EXCEPTIONS:
+            errors.append(
+                f"{c.case_id}: disallowed failure exception {c.exception_type!r} "
+                f"(allowed: {sorted(CONTRACT_RED_ALLOWED_EXCEPTIONS)})"
+            )
     return (not errors), errors, branch
 
 
@@ -346,7 +361,9 @@ def _run_gate_on_root(
     partitions: dict = {}
     if base:
         protect = protection_report(git_root, base, head or "HEAD", allow_inline_chg=allow_inline_chg)
-        partitions = protect.partitions or build_change_partition_report(git_root, base, head or "HEAD")
+        partitions = protect.partitions or build_change_partition_report(
+            git_root, base, head or "HEAD", allow_inline_chg=allow_inline_chg,
+        )
         checks.append(GateCheck(
             name="protect",
             ok=protect.ok(),
@@ -461,70 +478,71 @@ def _run_gate_on_root(
             continue
 
         runner_cfg = contract.runner_config()
-        try:
-            outcome = evaluate_check(
-                boundary,
-                pack,
-                contract.corpus_path,  # type: ignore[arg-type]
-                source=source_path,
-                interpreter=contract.interpreter,
-                runner_config=runner_cfg or None,
-                root=run_root,
-                known_deviations_path=known_path,
-            )
-            summary = outcome.report.summary()
-            errs = tuple(
-                f"{res.trace_id} ({res.behavior}): {res.klass}"
-                for res in outcome.report.results
-                if res.klass == "regression"
-            )
-            checks.append(GateCheck(
-                name=f"check:{feature_id}",
-                ok=outcome.report.exit_code == 0,
-                detail=(
-                    f"{summary['clean']} clean, {summary['regression']} regression, "
-                    f"{summary['known deviation']} known deviation"
-                ),
-                errors=errs,
-            ))
-        except (
-            ValidationError, CorpusError, ChangeError, ClassificationError,
-            ComparatorError, DeviationError, RunnerError, OSError, ValueError,
-        ) as exc:
-            checks.append(GateCheck(name=f"check:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
-
-        suite_path = contract.suite_path(exec_root)
-        suite_label = contract.suite_name or feature_id
-        if not suite_path or not suite_path.is_dir():
-            checks.append(GateCheck(
-                name=f"frozen:{suite_label}",
-                ok=False,
-                detail=f"missing frozen suite at {suite_path}",
-                errors=(f"no frozen suite at {suite_path}",),
-            ))
-        else:
+        if mode == "merge":
             try:
-                loaded_suite = load_suite(suite_path)
-                exec_root_suite = None if loaded_suite.requires else run_root
-                res = run_suite(
-                    loaded_suite,
-                    source_path,
-                    exec_root_suite,
+                outcome = evaluate_check(
+                    boundary,
+                    pack,
+                    contract.corpus_path,  # type: ignore[arg-type]
+                    source=source_path,
                     interpreter=contract.interpreter,
                     runner_config=runner_cfg or None,
-                    services_root=run_root,
+                    root=run_root,
+                    known_deviations_path=known_path,
+                )
+                summary = outcome.report.summary()
+                errs = tuple(
+                    f"{res.trace_id} ({res.behavior}): {res.klass}"
+                    for res in outcome.report.results
+                    if res.klass == "regression"
                 )
                 checks.append(GateCheck(
-                    name=f"frozen:{loaded_suite.suite_id}",
-                    ok=res.ok(),
-                    detail=f"{res.cases - len(res.failures)}/{res.cases} case(s) pass",
-                    errors=tuple(
-                        f"{f.trace} {f.behavior}: {f.differences[0].detail}"
-                        for f in res.failures
+                    name=f"check:{feature_id}",
+                    ok=outcome.report.exit_code == 0,
+                    detail=(
+                        f"{summary['clean']} clean, {summary['regression']} regression, "
+                        f"{summary['known deviation']} known deviation"
                     ),
+                    errors=errs,
                 ))
-            except (SuiteError, RunnerError, ValueError, OSError) as exc:
-                checks.append(GateCheck(name=f"frozen:{suite_label}", ok=False, detail=str(exc), errors=(str(exc),)))
+            except (
+                ValidationError, CorpusError, ChangeError, ClassificationError,
+                ComparatorError, DeviationError, RunnerError, OSError, ValueError,
+            ) as exc:
+                checks.append(GateCheck(name=f"check:{feature_id}", ok=False, detail=str(exc), errors=(str(exc),)))
+
+            suite_path = contract.suite_path(exec_root)
+            suite_label = contract.suite_name or feature_id
+            if not suite_path or not suite_path.is_dir():
+                checks.append(GateCheck(
+                    name=f"frozen:{suite_label}",
+                    ok=False,
+                    detail=f"missing frozen suite at {suite_path}",
+                    errors=(f"no frozen suite at {suite_path}",),
+                ))
+            else:
+                try:
+                    loaded_suite = load_suite(suite_path)
+                    exec_root_suite = None if loaded_suite.requires else run_root
+                    res = run_suite(
+                        loaded_suite,
+                        source_path,
+                        exec_root_suite,
+                        interpreter=contract.interpreter,
+                        runner_config=runner_cfg or None,
+                        services_root=run_root,
+                    )
+                    checks.append(GateCheck(
+                        name=f"frozen:{loaded_suite.suite_id}",
+                        ok=res.ok(),
+                        detail=f"{res.cases - len(res.failures)}/{res.cases} case(s) pass",
+                        errors=tuple(
+                            f"{f.trace} {f.behavior}: {f.differences[0].detail}"
+                            for f in res.failures
+                        ),
+                    ))
+                except (SuiteError, RunnerError, ValueError, OSError) as exc:
+                    checks.append(GateCheck(name=f"frozen:{suite_label}", ok=False, detail=str(exc), errors=(str(exc),)))
 
         if contract.runner.get("test_command") or has_adapter_behs:
             ta_rep = run_test_adapter(contract, exec_root, retry_count=retry_count)
@@ -560,10 +578,39 @@ def _run_gate_on_root(
                 ))
             else:
                 src_files, src_lines = _src_main_diff_stats(git_root, base, head or "HEAD") if base else ([], 0)
+                req_cases: list[str] = []
+                if manifest_v2 and isinstance(manifest_v2.get("mapped_behaviors"), dict):
+                    mapped_behs = manifest_v2["mapped_behaviors"]
+                    pack_ref = f"{pack.get('pack', '')}@{pack.get('version', '')}"
+                    chg_behs: set[str] = set()
+                    changes_dir = exec_root / "changes"
+                    if changes_dir.is_dir():
+                        for chg_f in sorted(changes_dir.glob("CHG-*.y*ml")):
+                            try:
+                                chg_obj = change_from_dict(load_yaml(chg_f))
+                            except Exception:  # noqa: BLE001
+                                continue
+                            if chg_obj.pack == pack_ref and chg_obj.status in ("accepted", "proposed"):
+                                chg_behs.update(chg_obj.behaviors)
+                    scoped_ids = sorted(chg_behs & set(mapped_behs)) if (chg_behs & set(mapped_behs)) else sorted(mapped_behs)
+                    for bid in scoped_ids:
+                        info = mapped_behs.get(bid)
+                        if isinstance(info, dict):
+                            req_cases.extend(str(c) for c in (info.get("expanded_cases") or []))
+                    req_cases = sorted(dict.fromkeys(req_cases))
+                elif has_adapter_behs:
+                    checks.append(GateCheck(
+                        name=f"test-adapter:{feature_id}",
+                        ok=False,
+                        detail="missing tests/frozen/manifest.json for contract-red",
+                        errors=("missing tests/frozen/manifest.json for `kind: test` contract-red check",),
+                    ))
+                    continue
                 red_ok, red_errs, branch_label = evaluate_contract_red_suite(
                     suite_rep,
                     src_main_files=src_files,
                     src_main_lines=src_lines,
+                    required_cases=req_cases,
                 )
                 checks.append(GateCheck(
                     name=f"test-adapter:{feature_id}",

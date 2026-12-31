@@ -321,7 +321,8 @@ class TestPreAnalysisSmallAgents(unittest.TestCase):
         self.assertEqual(len(contract_prompts), 2)
         self.assertEqual(recon_calls["n"], 2)
         for p in contract_prompts:
-            self.assertIn("Verified Pre-Analysis Brief (Grounded Recon & Test Mapping)", p)
+            self.assertIn("Pre-Analysis Brief (Recon & Grounded Test Whitelist)", p)
+            self.assertIn("[UNVERIFIED —", p)
             self.assertIn("OrderServiceTest#createsOrderIdempotently", p)
 
 

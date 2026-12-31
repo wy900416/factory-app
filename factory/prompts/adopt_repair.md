@@ -8,7 +8,10 @@ Proposed change scope: `changes/{{CHANGE_ID}}.yaml`
 
 - **Targeted Repair Only — Do NOT re-scan the entire repository.** Your previous contract draft is already present on disk in this workspace.
 - Read and edit **only** the contract files implicated by the failure report below (plus at most the specific source or test method needed to resolve an assertion, selector, or expected-output mismatch).
-- **Strict Interface Preservation**: Do NOT drop or remove any locked upstream protocol, discovered upstream operation, downstream dependency face, or passing behavior listed below. Shrinking protocol or operation scope across retries fails the `scope_shrinking` and `coverage` gates.
+- **Interface & Mapping Integrity**: Preserve established upstream protocols, operations, downstream dependencies, and passing behaviors listed below unless the failure report proves a selector or trace is invalid.
+- **Actual Executed Checks vs Human Review**:
+  - Automatic checks actually executed in v2 ADOPT are: `bp check-contract` (schema & traceability), `bp check` (live replay for `kind: trace` behaviors), `bp test-adapter` (real test execution, fresh JUnit XML reports, and non-zero executed methods for `kind: test` behaviors), `bp freeze --verify-discriminating`, `bp protect`, and `bp gate --mode merge`.
+  - Automatic static coverage / `reconcile` / `scope_shrinking` blockers are **not** run in v2. Coverage gaps (such as untested endpoints, Kafka/TCP paths without existing tests, or `GAP` items in the pre-analysis brief) require **human judgment**: record genuine ambiguities or untested surfaces under `## Open questions` in `specs/{{FEATURE_ID}}/spec.md` instead of silently dropping behaviors or mapping empty smoke tests (`contextLoads`).
 
 {{ESTABLISHED_SCOPE}}
 

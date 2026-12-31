@@ -403,20 +403,33 @@ def _selector_matches_case_id(selector: str, case_id: str) -> bool:
 
 
 def _find_test_file_for_selector(root: Path, selector: str) -> Path | None:
-    """Locate the test source file matching a selector path or Java/TS class name."""
+    """Locate the test source file matching a selector path or Java/Kotlin/Python/TS class name."""
     sel = selector.strip().split("#", 1)[0].split("::", 1)[0].strip()
     if not sel:
         return None
     direct = root / sel
     if direct.is_file():
         return direct
-    rel_java = sel.replace(".", "/") + ".java"
-    for prefix in ("src/test/java", "test", "tests"):
-        candidate = root / prefix / rel_java
-        if candidate.is_file():
-            return candidate
-    simple = sel.replace("/", ".").removesuffix(".java").rsplit(".", 1)[-1]
-    for pattern in (f"**/src/test/**/{simple}.java", f"**/src/test/**/{simple}.*"):
+    rel_stem = sel.replace(".", "/")
+    for prefix in ("", "src/test/java", "src/test/kotlin", "test", "tests"):
+        base_dir = (root / prefix) if prefix else root
+        for ext in (".java", ".kt", ".py"):
+            candidate = base_dir / f"{rel_stem}{ext}"
+            if candidate.is_file():
+                return candidate
+    if "." in sel:
+        py_mod_rel = sel.rsplit(".", 1)[0].replace(".", "/")
+        for prefix in ("", "tests", "test"):
+            base_dir = (root / prefix) if prefix else root
+            candidate = base_dir / f"{py_mod_rel}.py"
+            if candidate.is_file():
+                return candidate
+    simple = sel.replace("/", ".").removesuffix(".java").removesuffix(".kt").rsplit(".", 1)[-1]
+    for pattern in (
+        f"**/src/test/**/{simple}.java",
+        f"**/src/test/**/{simple}.kt",
+        f"**/src/test/**/{simple}.*",
+    ):
         for match in sorted(root.glob(pattern)):
             if match.is_file():
                 return match

@@ -83,6 +83,20 @@ def is_tier1_path(
     return False
 
 
+def _expand_dir_glob_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in patterns:
+        pat = raw.strip().replace("\\", "/").lstrip("./").rstrip("/")
+        if not pat:
+            continue
+        out.append(pat)
+        if not any(ch in pat for ch in ("*", "?", "[")):
+            out.append(f"{pat}/**")
+            if "/" in pat or pat in ("test", "tests"):
+                out.append(f"**/{pat}/**")
+    return tuple(dict.fromkeys(out))
+
+
 def is_tier2_path(
     rel_path: str,
     *,
@@ -93,7 +107,8 @@ def is_tier2_path(
     p = rel_path.replace("\\", "/").lstrip("./")
     if is_tier1_path(p, tier1_extra=tier1_extra, manifest_tier1_files=manifest_tier1_files):
         return False
-    return any(_match_glob(p, pat) for pat in tier2_patterns)
+    expanded = _expand_dir_glob_patterns(tier2_patterns)
+    return any(_match_glob(p, pat) for pat in expanded)
 
 
 def load_manifest_tier1_files(root: Path, ref: str | None = None) -> list[str]:
@@ -121,12 +136,87 @@ def load_manifest_tier1_files(root: Path, ref: str | None = None) -> list[str]:
     return sorted(str(k).replace("\\", "/") for k in digests)
 
 
-def load_approved_test_edits(root: Path, ref: str | None = None) -> list[dict]:
-    """Load `approved_test_edits` entries from `changes/CHG-*.yaml` on `ref` or working tree."""
+def _normalize_approved_edit_path(
+    raw_path: object,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] = (),
+) -> str | None:
+    if not isinstance(raw_path, str):
+        return None
+    stripped = raw_path.strip().replace("\\", "/")
+    if not stripped or stripped.startswith("/"):
+        return None
+    if ".." in PurePosixPath(stripped).parts:
+        return None
+    norm = PurePosixPath(stripped).as_posix().lstrip("./")
+    if not norm or norm == ".":
+        return None
+    if is_tier1_path(norm, tier1_extra=tier1_extra, manifest_tier1_files=manifest_tier1_files):
+        return None
+    return norm
+
+
+def _extract_valid_approved_edits_from_chg(
+    data: object,
+    source_chg: str,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] = (),
+) -> list[dict]:
+    """Validate CHG schema + `status == 'accepted'` before trusting `approved_test_edits`."""
+    if not isinstance(data, dict):
+        return []
+    try:
+        change = change_from_dict(data)
+    except ChangeError:
+        return []
+    if change.status != "accepted":
+        return []
+    raw_edits = data.get("approved_test_edits")
+    if raw_edits is None:
+        return []
+    if not isinstance(raw_edits, list):
+        return []
+    out: list[dict] = []
+    for item in raw_edits:
+        if not isinstance(item, dict):
+            continue
+        norm_path = _normalize_approved_edit_path(
+            item.get("path"),
+            tier1_extra=tier1_extra,
+            manifest_tier1_files=manifest_tier1_files,
+        )
+        if norm_path is None:
+            continue
+        out.append({
+            **item,
+            "path": norm_path,
+            "source_chg": source_chg,
+        })
+    return out
+
+
+def load_approved_test_edits(
+    root: Path,
+    ref: str | None = None,
+    *,
+    tier1_extra: Sequence[str] = (),
+    manifest_tier1_files: Sequence[str] | None = None,
+) -> list[dict]:
+    """Load `approved_test_edits` strictly from valid, `accepted` `changes/CHG-*.yaml` on `ref` (or working tree)."""
+    mf_files = (
+        list(manifest_tier1_files)
+        if manifest_tier1_files is not None
+        else load_manifest_tier1_files(root, ref)
+    )
     entries: list[dict] = []
     if ref:
-        paths = [p for p in _paths_at_ref(root, ref, "changes") if p.endswith((".yaml", ".yml"))]
-        for path in paths:
+        paths = [
+            p for p in _paths_at_ref(root, ref, "changes")
+            if p.endswith((".yaml", ".yml")) and PurePosixPath(p).name.startswith("CHG-")
+        ]
+        for path in sorted(paths):
             raw = _file_at_ref(root, ref, path)
             if raw is None:
                 continue
@@ -134,33 +224,31 @@ def load_approved_test_edits(root: Path, ref: str | None = None) -> list[dict]:
                 data = safe_load_yaml(raw.decode("utf-8"))
             except (UnicodeDecodeError, yaml.YAMLError):
                 continue
-            if not isinstance(data, dict):
-                continue
-            for item in data.get("approved_test_edits") or []:
-                if isinstance(item, dict) and item.get("path"):
-                    entries.append({
-                        **item,
-                        "path": str(item["path"]).replace("\\", "/").lstrip("./"),
-                        "source_chg": path,
-                    })
+            entries.extend(
+                _extract_valid_approved_edits_from_chg(
+                    data,
+                    path,
+                    tier1_extra=tier1_extra,
+                    manifest_tier1_files=mf_files,
+                )
+            )
     else:
         changes_dir = root / "changes"
         if changes_dir.is_dir():
             for f in sorted(changes_dir.glob("CHG-*.y*ml")):
                 try:
                     data = safe_load_yaml(f.read_text(encoding="utf-8"))
-                except (OSError, yaml.YAMLError):
-                    continue
-                if not isinstance(data, dict):
+                except (OSError, UnicodeDecodeError, yaml.YAMLError):
                     continue
                 rel_chg = f.relative_to(root).as_posix()
-                for item in data.get("approved_test_edits") or []:
-                    if isinstance(item, dict) and item.get("path"):
-                        entries.append({
-                            **item,
-                            "path": str(item["path"]).replace("\\", "/").lstrip("./"),
-                            "source_chg": rel_chg,
-                        })
+                entries.extend(
+                    _extract_valid_approved_edits_from_chg(
+                        data,
+                        rel_chg,
+                        tier1_extra=tier1_extra,
+                        manifest_tier1_files=mf_files,
+                    )
+                )
     return entries
 
 
@@ -242,6 +330,7 @@ def build_change_partition_report(
     head: str | None = None,
     *,
     tier1_extra: Sequence[str] = (),
+    allow_inline_chg: bool = False,
 ) -> dict:
     """Build the four-partition test & mapping change summary (docs/V2_PLAN.md §6.4)."""
     repo = Path(root).resolve()
@@ -253,7 +342,13 @@ def build_change_partition_report(
             "added_test_files": [],
         }
     mf_files = load_manifest_tier1_files(repo, base)
-    approved_entries = load_approved_test_edits(repo, head or None)
+    chg_ref = (head if head is not None else None) if allow_inline_chg else base
+    approved_entries = load_approved_test_edits(
+        repo,
+        chg_ref,
+        tier1_extra=tier1_extra,
+        manifest_tier1_files=mf_files,
+    )
     approved_paths = [e["path"] for e in approved_entries]
     t1 = check_tier1_paths(
         repo, base, head,
@@ -626,7 +721,9 @@ def report(
                     f"known deviation {kd_id} widens the oracle ({'; '.join(reasons)})"
                 )
 
-        partitions = build_change_partition_report(repo, base_sha, head_sha)
+        partitions = build_change_partition_report(
+            repo, base_sha, head_sha, allow_inline_chg=allow_inline_chg,
+        )
         result.partitions = partitions
         result.tier1_violations = list(partitions["tier1_violations"])
         result.tier2_violations = list(partitions["tier2_unapproved_modifications"])

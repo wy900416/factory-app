@@ -16,7 +16,9 @@ from factory.config import FactoryConfig
 from factory.drivers import AgentDriver, AgentTask, ToolPolicy, create_driver
 from factory.escalation import (
     build_contract_summary,
+    build_test_conflict_escalation,
     open_questions_to_decisions,
+    record_approved_test_edit,
     write_escalation,
 )
 from factory.feedback import (
@@ -28,10 +30,16 @@ from factory.feedback import (
     summarize_gate_report,
 )
 from factory.gate import CheckReport, GateExecutionError, GateReport, GateRunner
-from factory.models import DecisionItem, Escalation, RunState, utc_now_iso
+from factory.models import DecisionItem, DecisionOption, Escalation, RunState, utc_now_iso
 from factory.prompts import render_prompt
 from factory.store import RunStore
-from factory.workspace import WorkspaceError, WorkspaceManager, compute_contract_digest
+from factory.workspace import (
+    WorkspaceError,
+    WorkspaceManager,
+    compute_contract_digest,
+    is_tier1_path,
+    is_tier2_path,
+)
 
 CHG_NUM_RE = re.compile(r"^CHG-(\d+)\.ya?ml$")
 FR_ID_RE = re.compile(r"\b(FR-(?:[A-Za-z0-9]+-)*\d+[A-Za-z0-9_-]*)\b")
@@ -205,6 +213,25 @@ def _feature_uses_test_adapter(wt: Path, feature_id: str) -> tuple[bool, bool]:
     return has_trace, (has_adapter_beh or has_test_cmd)
 
 
+def _pack_has_mapped_test_behaviors(beh_path: Path) -> bool:
+    """Return True if `behaviors.yaml` declares at least one `evidence.kind == 'test'` behavior."""
+    if not beh_path.is_file():
+        return False
+    try:
+        pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    for beh in (pack.get("behaviors") or []) if isinstance(pack, dict) else []:
+        if not isinstance(beh, dict):
+            continue
+        ev = beh.get("evidence")
+        if isinstance(ev, dict) and str(ev.get("kind") or "").strip().lower() == "test":
+            return True
+        if str(beh.get("verifier") or "").strip().lower() == "test-adapter":
+            return True
+    return False
+
+
 class Orchestrator:
     """Slim fail-closed state machine with single-stage contract landing."""
 
@@ -240,6 +267,7 @@ class Orchestrator:
             integration_branch=config.integration_branch,
         )
         self._contract_driver = contract_driver
+        self._injected_contract_driver = contract_driver is not None
         self._coding_driver = coding_driver
         self._recon_driver = recon_driver
         self._on_progress = on_progress
@@ -266,7 +294,7 @@ class Orchestrator:
         if self.config.drivers.recon:
             self._recon_driver = create_driver(self.config.drivers.recon, self.config)
             return self._recon_driver
-        if self._contract_driver is None and self.config.drivers.contract in ("copilot-headless", "grok-headless"):
+        if not self._injected_contract_driver and self.config.drivers.contract in ("copilot-headless", "grok-headless"):
             return self._get_contract_driver()
         return None
 
@@ -500,8 +528,11 @@ class Orchestrator:
         answers: Mapping[str, str] | None = None,
         accept_chg: bool = False,
         allow_exclusions: bool = False,
+        approve_test_edits: Sequence[str] = (),
+        reason: str = "",
     ) -> RunState:
-        """Record human answers or CHG acceptance (strictly blocks --accept-chg if open questions remain)."""
+        """Record human answers, CHG acceptance, or Tier-2 test edit approvals."""
+        del allow_exclusions
         self.store.load_state(run_id)
         with self.store.lock_run(run_id):
             state = self.store.load_state(run_id)
@@ -509,6 +540,96 @@ class Orchestrator:
                 raise ValueError(
                     "cannot pass --accept-chg together with --answer; "
                     "submit answers first, run `factory resume`, then approve"
+                )
+
+            recorded_edits: list[dict[str, Any]] = []
+            if approve_test_edits:
+                target_ws = (
+                    self._ensure_impl_worktree(state)
+                    if state.contract_commit
+                    else (
+                        self._contract_worktree_path(state.run_id)
+                        if self._contract_worktree_path(state.run_id).is_dir()
+                        else self.repo_root
+                    )
+                )
+                mf_files = self.ws._load_manifest_tier1_files(target_ws) if target_ws.is_dir() else []
+                chg_rel = state.change_path or f"changes/CHG-{state.run_id}.yaml"
+                assoc_beh = ""
+                for d in state.pending_decisions or []:
+                    if isinstance(d, dict) and d.get("behavior"):
+                        assoc_beh = str(d["behavior"])
+                        break
+                if not assoc_beh and state.feature_id:
+                    _, behs_sum, _ = build_contract_summary(target_ws, state.feature_id, state.change_path)
+                    assoc_beh = ", ".join(b["id"] for b in behs_sum if b.get("id")) or state.feature_id
+
+                approved_norm_set: set[str] = set()
+                for raw_tp in approve_test_edits:
+                    norm_tp = str(raw_tp or "").strip().replace("\\", "/").lstrip("./")
+                    if not norm_tp or str(raw_tp).strip().startswith("/") or ".." in Path(norm_tp).parts:
+                        raise ValueError(f"invalid test edit path: {raw_tp!r}")
+                    if is_tier1_path(
+                        norm_tp,
+                        tier1_extra=self.config.policy.tier1_extra,
+                        manifest_tier1_files=mf_files,
+                    ):
+                        raise ValueError(f"cannot approve Tier-1 read-only path: {norm_tp}")
+                    if not is_tier2_path(
+                        norm_tp,
+                        tier1_extra=self.config.policy.tier1_extra,
+                        manifest_tier1_files=mf_files,
+                        tier2_patterns=self.config.policy.tier2_paths,
+                    ):
+                        raise ValueError(f"path is not a Tier-2 test path: {norm_tp}")
+                    approved_norm_set.add(norm_tp)
+
+                # Write accepted CHG entry on `target_ws` (and mirror to `repo_root` only if no contract_commit yet)
+                if state.contract_commit and self.ws.current_head(target_ws) != state.contract_commit:
+                    self.ws.reset_worktree_hard(target_ws, state.contract_commit)
+                for norm_tp in sorted(approved_norm_set):
+                    recorded_edits.append(
+                        record_approved_test_edit(
+                            target_ws,
+                            chg_rel,
+                            test_path=norm_tp,
+                            conflict_behavior=assoc_beh,
+                            approved_by=self.config.owner,
+                            reason=reason,
+                            feature_id=state.feature_id,
+                        )
+                    )
+                if state.contract_commit:
+                    state.contract_commit = self.ws.commit_approved_test_edit_chg(
+                        target_ws,
+                        chg_rel,
+                        contract_commit=state.contract_commit,
+                    )
+                state.change_path = chg_rel
+                existing_meta = [str(p) for p in (state.metadata.get("approved_test_edits") or ())]
+                state.metadata["approved_test_edits"] = list(
+                    dict.fromkeys([*existing_meta, *[e["path"] for e in recorded_edits]])
+                )
+                state.metadata["approved_test_edit_records"] = [
+                    *list(state.metadata.get("approved_test_edit_records") or []),
+                    *recorded_edits,
+                ]
+                # Clear matching `TC-*` pending decisions for the approved path(s)
+                remaining_decs: list[dict[str, Any]] = []
+                for d in state.pending_decisions or []:
+                    if not isinstance(d, dict):
+                        continue
+                    did = str(d.get("id") or "")
+                    q_txt = str(d.get("question") or "")
+                    if did.startswith("TC-") and any(f"`{ap}`" in q_txt for ap in approved_norm_set):
+                        continue
+                    remaining_decs.append(d)
+                state.pending_decisions = remaining_decs
+                state.metadata["coding_feedback"] = (
+                    "## Human Approved Tier-2 Test Edit(s)\n"
+                    "You are authorized to modify ONLY the following approved Tier-2 test path(s):\n"
+                    + "\n".join(f"- `{p}`" for p in sorted(approved_norm_set))
+                    + "\nAll other existing Tier-2 tests and all Tier-1 files remain strictly read-only."
                 )
 
             pending_ids = {
@@ -569,7 +690,15 @@ class Orchestrator:
                 state.approved = True
                 state.pending_decisions = []
 
-            self._log(state, "human_approved", {"answers": dict(answers or {}), "accept_chg": accept_chg})
+            self._log(
+                state,
+                "human_approved",
+                {
+                    "answers": dict(answers or {}),
+                    "accept_chg": accept_chg,
+                    "approved_test_edits": [e["path"] for e in recorded_edits],
+                },
+            )
             self.store.save_state(state)
             return state
 
@@ -601,6 +730,11 @@ class Orchestrator:
                 if state.pending_decisions:
                     rem = ", ".join(str(d.get("id")) for d in state.pending_decisions)
                     raise ValueError(f"cannot resume run {run_id}: unanswered decision(s): {rem}")
+                if state.stage == "IMPLEMENT" and state.contract_commit:
+                    state.status = "running"
+                    self._log(state, "run_resumed", {"from_stage": state.stage})
+                    self.store.save_state(state)
+                    return self._run_implement_verify_deliver(state, keep_workspaces=keep_ws)
                 if not state.approved and not state.answers:
                     return state
                 state.status = "running"
@@ -747,9 +881,9 @@ class Orchestrator:
         assert state.feature_id is not None and state.source_path is not None
         change_id = str(state.metadata.get("change_id") or _next_change_id(wt))
         feedback = str(state.metadata.get("contract_feedback") or "")
+        pre_brief = self._ensure_pre_analysis_brief(state, wt)
         driver = self._get_contract_driver()
         max_attempts = self.config.budgets.contract_attempts + self._budget_ext(state)
-        pre_brief = self._ensure_pre_analysis_brief(state, wt)
 
         while state.contract_attempts < max_attempts:
             state.contract_attempts += 1
@@ -1064,10 +1198,14 @@ class Orchestrator:
             self._emit_progress(
                 f"contract attempt {attempt}/{max_attempts} finished (exit={result.exit_code}, duration={result.duration_s}s)"
             )
+            allow_test_sync = _pack_has_mapped_test_behaviors(
+                export_ws / "specs" / state.feature_id / "behaviors.yaml"
+            )
             sync = self.ws.sync_contract_back(
                 export_ws, wt, snapshot,
                 target_feature=state.feature_id,
                 allowed_change_path=expected_chg_path,
+                allow_test_and_skeleton=allow_test_sync,
             )
             self._wipe_contract_export(state.run_id)
             self._log(
@@ -1215,6 +1353,10 @@ class Orchestrator:
             )
             self._log(state, "suite_frozen", {"output": freeze_out})
 
+            is_incremental_test_contract = (
+                state.mode != "ADOPT"
+                and _pack_has_mapped_test_behaviors(wt / "specs" / state.feature_id / "behaviors.yaml")
+            )
             self._emit_progress("committing contract...")
             state.contract_commit = self.ws.commit_contract_single_stage(
                 wt,
@@ -1222,6 +1364,7 @@ class Orchestrator:
                 change_rel_path=state.change_path,
                 owner=self.config.owner,
                 include_ledger=(state.mode == "ADOPT"),
+                include_tests_and_skeleton=is_incremental_test_contract,
             )
             self._log(state, "contract_committed", {"commit": state.contract_commit})
 
@@ -1271,6 +1414,49 @@ class Orchestrator:
                     )
                 state.candidate_commit = state.contract_commit
                 return self._deliver(state, wt, keep_workspaces=keep_workspaces)
+
+            if is_incremental_test_contract:
+                self._emit_progress(f"running bp gate --mode contract-red for {state.feature_id}...")
+                red_rep = self.gate.gate(
+                    wt,
+                    base=base_ref,
+                    head=state.contract_commit,
+                    allow_inline_chg=True,
+                    features=(state.feature_id,),
+                    checkout_head=True,
+                    mode="contract-red",
+                    retry_count=state.retry_count,
+                )
+                self.store.write_gate_report(state.run_id, "gate-contract-red.json", red_rep.to_dict())
+                state.last_gate_summary = red_rep.to_dict().get("summary")
+                if not red_rep.ok or not red_rep.checks:
+                    state.last_failure_kind = "contract_red_failed"
+                    preserved_details = self._rollback_failed_contract_landing(state, wt, base_ref)
+                    bundle = summarize_gate_report(red_rep, max_bytes=self.config.budgets.feedback_max_bytes)
+                    state.metadata["contract_feedback"] = bundle.text
+                    red_decision = DecisionItem(
+                        id="CR-001",
+                        question=(
+                            "Incremental mapped test contract did not fail as expected under `contract-red` "
+                            "(e.g. unexpected green / skipped / disallowed exception). Revise contract test?"
+                        ),
+                        options=(
+                            DecisionOption(
+                                id="REVISE",
+                                label="Revise contract test so it fails cleanly before implementation",
+                            ),
+                        ),
+                    )
+                    return self._escalate(
+                        state,
+                        "contract_red_failed",
+                        f"Incremental test contract failed contract-red pre-implementation check: "
+                        f"{', '.join(bundle.failed_checks) or 'empty gate'}",
+                        decisions=(red_decision,),
+                        waiting_human=True,
+                        worktree_for_summary=wt,
+                        details={**preserved_details, "gate_summary": bundle.text},
+                    )
         except Exception as exc:  # noqa: BLE001
             preserved_details: dict[str, Any] = {}
             try:
@@ -1356,16 +1542,68 @@ class Orchestrator:
             )
             self._log(state, "coding_attempt", {"attempt": attempt, "driver": driver.name, "exit_code": result.exit_code})
 
-            # L2 enforcement: protected paths relative to contract_commit.
+            # L2 enforcement: protected paths + Tier-1 read-only files relative to contract_commit.
             prot = self.ws.check_protected_paths(impl_ws, state.contract_commit)
-            if not prot.ok:
+            t1_violations = (
+                ()
+                if prot.history_rewritten
+                else self.ws.check_tier1_paths(
+                    impl_ws,
+                    state.contract_commit,
+                    tier1_extra=self.config.policy.tier1_extra,
+                )
+            )
+            if not prot.ok or t1_violations:
+                combined_v = tuple(dict.fromkeys([*prot.violations, *t1_violations]))
                 state.protected_violations += 1
                 self.ws.rollback_violating_attempt(impl_ws, pre_ref, state.contract_commit)
-                self._log(state, "protected_violation", {"attempt": attempt, "violations": list(prot.violations)})
-                feedback = build_violation_feedback(prot.violations, history_rewritten=prot.history_rewritten)
+                self._log(state, "protected_violation", {"attempt": attempt, "violations": list(combined_v)})
+                feedback = build_violation_feedback(combined_v, history_rewritten=prot.history_rewritten)
                 state.metadata["coding_feedback"] = feedback
                 self.store.save_state(state)
                 continue
+
+            # Tier-2 enforcement: existing unmapped tests pause for TEST_CONFLICT unless explicitly approved.
+            approved_edits = tuple(str(p) for p in (state.metadata.get("approved_test_edits") or ()))
+            t2_violations = self.ws.check_tier2_paths(
+                impl_ws,
+                state.contract_commit,
+                tier1_extra=self.config.policy.tier1_extra,
+                approved_test_edits=approved_edits,
+                tier2_patterns=self.config.policy.tier2_paths,
+            )
+            if t2_violations:
+                diff_summary = self.ws.diff_paths(impl_ws, state.contract_commit, t2_violations)
+                _, behs_sum, chg_scope = build_contract_summary(impl_ws, state.feature_id, state.change_path)
+                assoc_beh = ", ".join(b["id"] for b in behs_sum if b.get("id")) or state.feature_id
+                self.ws.rollback_violating_attempt(impl_ws, pre_ref, state.contract_commit)
+                esc = build_test_conflict_escalation(
+                    state.run_id,
+                    conflict_files=t2_violations,
+                    conflict_behavior=assoc_beh,
+                    diff_summary=diff_summary,
+                    behaviors_summary=behs_sum,
+                    change_scope=chg_scope,
+                )
+                write_escalation(self.store.run_dir(state.run_id), esc)
+                state.escalation_reason = esc.reason
+                state.escalation_summary = esc.summary
+                state.pending_decisions = [d.to_dict() for d in esc.decisions]
+                state.status = "waiting_human"
+                state.stage = "IMPLEMENT"
+                state.waiting_since = utc_now_iso()
+                self._log(
+                    state,
+                    "test_conflict_paused",
+                    {
+                        "attempt": attempt,
+                        "conflict_files": list(t2_violations),
+                        "conflict_behavior": assoc_beh,
+                    },
+                )
+                self._emit_progress(f"waiting for human: TEST_CONFLICT — {esc.summary}")
+                self.store.save_state(state)
+                return state
 
             if result.exit_code != 0:
                 feedback = f"Coding agent exited with code {result.exit_code}: {result.summary}"

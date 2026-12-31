@@ -64,6 +64,20 @@ def is_tier1_path(
     return any(_match_tier_glob(p, pat) for pat in (*DEFAULT_TIER1_PATTERNS, *tier1_extra))
 
 
+def _expand_dir_glob_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in patterns:
+        pat = raw.strip().replace("\\", "/").lstrip("./").rstrip("/")
+        if not pat:
+            continue
+        out.append(pat)
+        if not any(ch in pat for ch in ("*", "?", "[")):
+            out.append(f"{pat}/**")
+            if "/" in pat or pat in ("test", "tests"):
+                out.append(f"**/{pat}/**")
+    return tuple(dict.fromkeys(out))
+
+
 def is_tier2_path(
     rel_path: str,
     *,
@@ -74,7 +88,8 @@ def is_tier2_path(
     p = rel_path.replace("\\", "/").lstrip("./")
     if is_tier1_path(p, tier1_extra=tier1_extra, manifest_tier1_files=manifest_tier1_files):
         return False
-    return any(_match_tier_glob(p, pat) for pat in tier2_patterns)
+    expanded = _expand_dir_glob_patterns(tier2_patterns)
+    return any(_match_tier_glob(p, pat) for pat in expanded)
 
 
 class WorkspaceError(RuntimeError):
@@ -283,6 +298,8 @@ class WorkspaceManager:
         target_feature: str,
         allowed_change_path: str | None = None,
         initial_snapshot: dict[str, str] | None = None,
+        allow_test_and_skeleton: bool = False,
+        dst_root: Path | None = None,
     ) -> bool:
         if not _is_safe_rel(rel):
             return False
@@ -301,6 +318,18 @@ class WorkspaceManager:
         posix = PurePosixPath(rel)
         if len(posix.parts) == 2 and posix.parts[0] == "changes" and CHG_FILENAME_RE.match(posix.parts[1]):
             return allowed_change_path is None or rel == allowed_change_path.replace("\\", "/")
+        if allow_test_and_skeleton and not is_tier1_path(rel):
+            norm_slash = f"/{rel.lstrip('/')}"
+            if "/src/main/" in norm_slash:
+                return True
+            if is_tier2_path(rel):
+                # Commit 1 may add/revise NEW Tier-2 test files, never overwrite existing baseline Tier-2 tests.
+                if dst_root is None:
+                    return True
+                if (dst_root / ".git").exists():
+                    in_head = self._git(dst_root, "cat-file", "-e", f"HEAD:{rel}", check=False)
+                    return in_head.returncode != 0
+                return not (dst_root / rel).exists()
         return False
 
     def sync_contract_back(
@@ -311,6 +340,7 @@ class WorkspaceManager:
         *,
         target_feature: str,
         allowed_change_path: str | None = None,
+        allow_test_and_skeleton: bool = False,
     ) -> ContractSyncResult:
         ws = Path(contract_ws).resolve()
         dst_root = Path(target_root).resolve()
@@ -344,6 +374,8 @@ class WorkspaceManager:
                     target_feature=target_feature,
                     allowed_change_path=allowed_change_path,
                     initial_snapshot=initial_snapshot,
+                    allow_test_and_skeleton=allow_test_and_skeleton,
+                    dst_root=dst_root,
                 ):
                     rejected.append(rel)
                     continue
@@ -567,12 +599,12 @@ class WorkspaceManager:
         self._git(wt, "clean", "-fdx", "--", *self.protected_paths)
         self._git(wt, "clean", "-fd")
         check = self.check_protected_paths(wt, contract_commit)
-        if not check.ok:
+        if not check.ok or self.check_tier1_paths(wt, contract_commit):
             if check.history_rewritten:
                 self._git(wt, "reset", "--hard", contract_commit)
             else:
-                self._git(wt, "checkout", contract_commit, "--", *self.protected_paths)
-                self._git(wt, "clean", "-fdx", "--", *self.protected_paths)
+                self._git(wt, "reset", "--hard", contract_commit)
+                self._git(wt, "clean", "-fdx")
 
     def check_and_revert_adopt_source(self, worktree: str | Path, base_commit: str) -> list[str]:
         wt = Path(worktree).resolve()
@@ -602,6 +634,41 @@ class WorkspaceManager:
                     shutil.rmtree(path, ignore_errors=True)
         return reverted
 
+    def diff_paths(
+        self,
+        worktree: str | Path,
+        base_ref: str,
+        paths: Sequence[str],
+        *,
+        max_chars: int = 4000,
+    ) -> str:
+        """Return bounded unified git diff for `paths` against `base_ref`."""
+        wt = Path(worktree).resolve()
+        if not paths:
+            return ""
+        proc = self._git(wt, "diff", base_ref, "--", *paths, check=False)
+        out = (proc.stdout or "").strip()
+        if len(out) > max_chars:
+            return out[:max_chars].rstrip() + "\n... (truncated)"
+        return out
+
+    def commit_approved_test_edit_chg(
+        self,
+        worktree: str | Path,
+        change_rel_path: str,
+        *,
+        contract_commit: str,
+    ) -> str:
+        """Commit human-approved `approved_test_edits` in `changes/CHG-*.yaml` onto `contract_commit`."""
+        wt = Path(worktree).resolve()
+        if self.current_head(wt) != contract_commit:
+            self._git(wt, "reset", "--hard", contract_commit)
+        self._git(wt, "add", "--", change_rel_path)
+        if self._git(wt, "diff", "--cached", "--quiet", check=False).returncode == 0:
+            return self.current_head(wt)
+        self._git(wt, "commit", "-m", f"chore(contract): approve Tier-2 test edit in {change_rel_path}")
+        return self.current_head(wt)
+
     def commit_contract_single_stage(
         self,
         worktree: str | Path,
@@ -610,6 +677,7 @@ class WorkspaceManager:
         change_rel_path: str | None,
         owner: str,
         include_ledger: bool = False,
+        include_tests_and_skeleton: bool = False,
     ) -> str:
         """Single-stage contract commit: accept CHG + commit specs, corpus, and frozen suite together."""
         wt = Path(worktree).resolve()
@@ -632,9 +700,23 @@ class WorkspaceManager:
         candidates = [p for p in ("changes", "specs", "corpus", "tests/frozen") if (wt / p).exists()]
         if include_ledger and (wt / "ledger").exists():
             candidates.append("ledger")
+        if include_tests_and_skeleton:
+            for cmd in (
+                ("diff", "--name-only", "-z", "HEAD"),
+                ("ls-files", "--others", "--exclude-standard", "-z"),
+            ):
+                proc = self._git(wt, *cmd)
+                for item in proc.stdout.split("\0"):
+                    if not item or item.startswith((".factory/runs/", "tests/frozen/")):
+                        continue
+                    if is_tier1_path(item):
+                        continue
+                    norm_slash = f"/{item.lstrip('/')}"
+                    if "/src/main/" in norm_slash or is_tier2_path(item):
+                        candidates.append(item)
         if not candidates:
             raise WorkspaceError(f"no contract paths found in {wt}")
-        self._git(wt, "add", "-A", "--", *candidates)
+        self._git(wt, "add", "-A", "--", *dict.fromkeys(candidates))
         self._git(wt, "commit", "--allow-empty", "-m", f"feat(contract): accept and freeze {feature_id}")
         return self.current_head(wt)
 

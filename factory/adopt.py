@@ -42,6 +42,13 @@ _BUILD_FILENAMES = (
     "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
     "gradle.properties", "pom.xml", "package.json", "Makefile",
 )
+_MODULE_MARKERS = ("build.gradle", "build.gradle.kts", "pom.xml", "package.json", "pyproject.toml")
+_SETTINGS_PROJECT_DIR_RE = re.compile(
+    r"""project\s*\(\s*['"](:?[^'"$]+)['"]\s*\)\s*\.\s*projectDir\s*=\s*"""
+    r"""(?:new\s+File\s*\(\s*(?:(?:settingsDir|rootDir|rootProject\.projectDir)\s*,\s*)?|file\s*\(\s*)"""
+    r"""['"](?:\$(?:rootDir|settingsDir)/|\$\{(?:rootDir|settingsDir)\}/|\./)?([^'"$]+)['"]"""
+)
+_GRADLE_EXECUTABLES = frozenset({"gradlew", "gradle", "gradlew.bat", "gradle.bat"})
 
 
 @dataclass(frozen=True)
@@ -131,24 +138,93 @@ def _is_safe_existing_dir(repo: Path, rel: str) -> str | None:
     return norm if (repo / norm).is_dir() else None
 
 
+def _infer_source_module_rel(repo: Path, source: str | None) -> str:
+    """Resolve `source` (whether module root, `.../src/main/java`, or a file) to module root relative to `repo`."""
+    if not source or str(source).strip() in ("", "."):
+        return "."
+    repo_res = repo.resolve()
+    raw_p = Path(str(source).strip())
+    target = raw_p.resolve() if raw_p.is_absolute() else (repo_res / raw_p).resolve()
+    try:
+        target.relative_to(repo_res)
+    except ValueError:
+        return "."
+
+    cur = target if (target.exists() and target.is_dir()) else target.parent
+    while not cur.exists() and cur != repo_res and cur.parent != cur:
+        cur = cur.parent
+    if cur == repo_res:
+        return "."
+
+    src_parent: Path | None = None
+    d = cur
+    while True:
+        if d != repo_res and d.name in ("src", "target", "build", "dist", "out") and d.parent != d:
+            if src_parent is None:
+                src_parent = d.parent
+        else:
+            if any((d / m).is_file() for m in _MODULE_MARKERS):
+                if d == repo_res and src_parent is not None and src_parent != repo_res:
+                    return src_parent.relative_to(repo_res).as_posix()
+                return "." if d == repo_res else d.relative_to(repo_res).as_posix()
+            if d != repo_res and ((d / "src" / "main").is_dir() or (d / "src" / "test").is_dir()):
+                return d.relative_to(repo_res).as_posix()
+        if d == repo_res or d.parent == d:
+            break
+        d = d.parent
+
+    if src_parent is not None and src_parent != repo_res:
+        return src_parent.relative_to(repo_res).as_posix()
+    if target.exists() and target.is_dir():
+        rel = target.relative_to(repo_res).as_posix()
+        return rel or "."
+    return "."
+
+
 def _discover_modules(repo: Path) -> list[tuple[str, str]]:
     modules: list[tuple[str, str]] = []
+    proj_to_dir: dict[str, str] = {}
+    included_projs: list[str] = []
     for sf_name in ("settings.gradle", "settings.gradle.kts"):
         sf = repo / sf_name
         if not sf.is_file():
             continue
         text = sf.read_text(encoding="utf-8", errors="replace")
+        for pm in _SETTINGS_PROJECT_DIR_RE.finditer(text):
+            proj_key = pm.group(1).strip().lstrip(":")
+            rel_dir = _is_safe_existing_dir(repo, pm.group(2))
+            if proj_key and rel_dir and rel_dir != ".":
+                proj_to_dir[proj_key] = rel_dir
         for match in re.finditer(r"include\s*\(?([^\n\)]+)\)?", text):
             for tok in re.findall(r"""['"]([^'"]+)['"]""", match.group(1)):
-                sub = tok.strip().lstrip(":").replace(":", "/")
-                if sub and (repo / sub).is_dir():
-                    modules.append((sub.replace("/", "-"), sub))
+                clean_tok = tok.strip().lstrip(":")
+                if clean_tok:
+                    included_projs.append(clean_tok)
+    for proj_key, rel_dir in proj_to_dir.items():
+        modules.append((proj_key.replace(":", "-"), rel_dir))
+    for clean_tok in included_projs:
+        if clean_tok in proj_to_dir:
+            continue
+        sub = clean_tok.replace(":", "/")
+        if sub and (repo / sub).is_dir():
+            modules.append((sub.replace("/", "-"), sub))
     if not modules:
-        for child in sorted(repo.iterdir()):
-            if child.is_dir() and not child.name.startswith(".") and any(
-                (child / m).is_file() for m in ("build.gradle", "build.gradle.kts", "pom.xml", "package.json")
-            ):
-                modules.append((child.name, child.name))
+        for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
+            dp = Path(dirpath)
+            rel_dp = "." if dp == repo else dp.relative_to(repo).as_posix()
+            depth = 0 if rel_dp == "." else len(rel_dp.split("/"))
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_DIRS and not d.startswith(".") and d not in ("src", "specs", "changes", "corpus", "ledger", "tests")
+                or (d == "src" and depth == 0)
+            )
+            if rel_dp != "." and not rel_dp.endswith("/src") and rel_dp != "src":
+                if any(f in filenames for f in ("build.gradle", "build.gradle.kts", "pom.xml", "package.json")):
+                    modules.append((dp.name, rel_dp))
+                    dirnames[:] = []
+                    continue
+            if depth >= 3:
+                dirnames[:] = []
     if not modules:
         modules.append((repo.name or "root", "."))
     seen: set[str] = set()
@@ -375,8 +451,8 @@ def _collect_build_and_ci_snippets(repo: Path, source: str | None, *, max_total_
         if (repo / name).is_file():
             candidate_files.append(repo / name)
     if source:
-        src_p = (repo / source).resolve() if not Path(source).is_absolute() else Path(source).resolve()
-        cur = src_p if src_p.is_dir() else src_p.parent
+        mod_rel = _infer_source_module_rel(repo, source)
+        cur = (repo / mod_rel).resolve() if mod_rel != "." else repo
         while cur != repo and cur.parent != cur:
             for name in _BUILD_FILENAMES:
                 if (cur / name).is_file() and (cur / name) not in candidate_files:
@@ -402,13 +478,89 @@ def _collect_build_and_ci_snippets(repo: Path, source: str | None, *, max_total_
     return "\n".join(chunks)
 
 
-def validate_recon_plan(repo_root: str | Path, raw_plan: Any) -> tuple[dict[str, Any], list[str]]:
-    """Mechanically verify directories and `./wrapper` executables in `ReconPlan`."""
+def _verify_gradle_command_dry_run(
+    cwd: Path,
+    cmd: list[str],
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[str, str]:
+    """Run `<gradle> <tasks> --dry-run` to distinguish verified, invalid, and unverified commands.
+
+    Returns `(status, reason)` where `status` is `'verified' | 'invalid' | 'unverified'`.
+    """
+    exe_name = Path(cmd[0]).name.lower()
+    if exe_name not in _GRADLE_EXECUTABLES:
+        return "unverified", f"non-Gradle executable {cmd[0]!r} (wrapper existence checked only)"
+    task_args = [arg for arg in cmd[1:] if arg != "--dry-run"]
+    if not task_args:
+        return "unverified", "no Gradle task specified"
+
+    exe_token = cmd[0]
+    if exe_token.startswith("./"):
+        script_path = cwd / exe_token[2:]
+        if not os.access(script_path, os.X_OK):
+            if script_path.suffix.lower() == ".bat":
+                return "unverified", f"{exe_token} is not executable on this host"
+            argv = ["sh", str(script_path), *task_args, "--dry-run", "--no-daemon", "--console=plain"]
+        else:
+            argv = [str(script_path), *task_args, "--dry-run", "--no-daemon", "--console=plain"]
+    else:
+        argv = [exe_token, *task_args, "--dry-run", "--no-daemon", "--console=plain"]
+
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "unverified", f"Gradle --dry-run timed out after {timeout_s:.0f}s"
+    except OSError as exc:
+        return "unverified", f"cannot execute {exe_token}: {exc}"
+
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+    if proc.returncode == 0:
+        if "SKIPPED" in combined or "BUILD SUCCESSFUL" in combined:
+            return "verified", ""
+        return "unverified", "wrapper exited 0 without Gradle `--dry-run` task output"
+
+    env_markers = (
+        "JAVA_HOME",
+        "Unable to locate a Java Runtime",
+        "java: not found",
+        "java: command not found",
+        "gradle-wrapper.jar",
+        "Permission denied",
+        "UnknownHostException",
+        "ConnectException",
+    )
+    tail_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    tail = "; ".join(tail_lines[-4:])[:240] if tail_lines else f"exit code {proc.returncode}"
+    if any(m.lower() in combined.lower() for m in env_markers):
+        return "unverified", f"Gradle --dry-run unavailable in current environment ({tail})"
+    return "invalid", tail
+
+
+def validate_recon_plan(
+    repo_root: str | Path,
+    raw_plan: Any,
+    *,
+    verify_gradle: bool = True,
+    dry_run_timeout_s: float = 30.0,
+) -> tuple[dict[str, Any], list[str]]:
+    """Mechanically verify directories, `./wrapper` executables, and Gradle `--dry-run` tasks in `ReconPlan`."""
     repo = Path(repo_root).resolve()
     if not isinstance(raw_plan, dict):
         return {}, ["recon output must be a JSON object"]
     warnings: list[str] = []
     out: dict[str, Any] = {}
+    verified_commands: dict[str, bool] = {}
+    unverified_reasons: dict[str, str] = {}
 
     for dir_key in ("root", "build_cwd", "test_cwd"):
         if dir_key in raw_plan and raw_plan[dir_key] is not None:
@@ -426,8 +578,34 @@ def validate_recon_plan(repo_root: str | Path, raw_plan: Any) -> tuple[dict[str,
             exe = cmd[0]
             if exe.startswith("./") and not (repo / cwd_rel / exe[2:]).is_file():
                 warnings.append(f"recon {cmd_key} wrapper {exe!r} missing in {cwd_rel!r}; dropped")
+                continue
+            if verify_gradle and Path(exe).name.lower() in _GRADLE_EXECUTABLES:
+                status, reason = _verify_gradle_command_dry_run(
+                    repo / cwd_rel, cmd, timeout_s=dry_run_timeout_s,
+                )
+                if status == "invalid":
+                    warnings.append(f"recon {cmd_key} {cmd!r} failed Gradle --dry-run ({reason}); dropped")
+                    continue
+                if status == "verified":
+                    out[cmd_key] = cmd
+                    verified_commands[cmd_key] = True
+                else:
+                    out[cmd_key] = cmd
+                    verified_commands[cmd_key] = False
+                    unverified_reasons[cmd_key] = reason
             else:
                 out[cmd_key] = cmd
+                verified_commands[cmd_key] = False
+                unverified_reasons[cmd_key] = (
+                    "Gradle --dry-run verification disabled"
+                    if Path(exe).name.lower() in _GRADLE_EXECUTABLES
+                    else f"non-Gradle command ({exe}); task graph not pre-verified via Gradle"
+                )
+
+    if verified_commands:
+        out["verified_commands"] = verified_commands
+    if unverified_reasons:
+        out["unverified_reasons"] = unverified_reasons
 
     if isinstance(raw_plan.get("build_tool"), str) and raw_plan["build_tool"].strip():
         out["build_tool"] = raw_plan["build_tool"].strip().lower()
@@ -526,20 +704,29 @@ def run_adopt_pre_analysis(
     else:
         warnings.append(f"recon agent exited {res_recon.exit_code}")
 
-    # Scope modules to target source (or Recon's verified modules, falling back to deterministic modules)
+    # Scope modules to target source (resolving `.../src/main/java` to its enclosing module root)
+    resolved_source_mod = _infer_source_module_rel(repo, source)
     target_rel = str(recon_plan.get("root") or "").strip()
     raw_mods = (
         [(m["name"], m["root"]) for m in recon_plan["modules"]]
         if recon_plan.get("modules")
         else _discover_modules(repo)
     )
-    if source and source != ".":
-        norm_src = source.strip().replace("\\", "/").rstrip("/")
-        scoped = [(n, r) for n, r in raw_mods if r != "." and (norm_src == r or norm_src.startswith(r + "/"))]
+    if resolved_source_mod and resolved_source_mod != ".":
+        scoped = [
+            (n, r) for n, r in raw_mods
+            if r != "." and (
+                resolved_source_mod == r
+                or resolved_source_mod.startswith(r + "/")
+                or r.startswith(resolved_source_mod + "/")
+            )
+        ]
         if scoped:
             raw_mods = scoped
-        elif target_rel and target_rel != ".":
-            raw_mods = [(target_rel.replace("/", "-"), target_rel)]
+        else:
+            raw_mods = [(Path(resolved_source_mod).name, resolved_source_mod)]
+    elif source and source != "." and target_rel and target_rel != ".":
+        raw_mods = [(target_rel.replace("/", "-"), target_rel)]
 
     # Build AdoptModules with main source file lists for semantic context
     modules_with_main: list[tuple[AdoptModule, list[str]]] = []
@@ -609,24 +796,49 @@ def run_adopt_pre_analysis(
 
 
 def format_pre_analysis_brief(pre: dict[str, Any]) -> str:
-    """Render grounded pre-analysis JSON into a concise Markdown brief for the final Contract Agent."""
+    """Render grounded pre-analysis JSON into a concise Markdown brief for the final Contract Agent.
+
+    Strictly separates Gradle `--dry-run`-verified commands from unverified candidate commands so
+    neither initial discovery nor targeted repair prompts falsely label unverified tasks as verified.
+    """
     plan = pre.get("recon_plan") or {}
     behaviors = pre.get("behaviors") or []
     gaps = pre.get("gaps") or []
     if not plan and not behaviors and not gaps:
         return ""
+
+    verified_cmds = plan.get("verified_commands") if isinstance(plan.get("verified_commands"), dict) else {}
+    unverified_reasons = plan.get("unverified_reasons") if isinstance(plan.get("unverified_reasons"), dict) else {}
+    cmd_keys = ("build_command", "test_command")
+    meta_keys = ("build_tool", "root", "build_cwd", "source_artifact", "interpreter", "test_cwd", "protocols")
+    verified_present = [k for k in cmd_keys if k in plan and verified_cmds.get(k) is True]
+    unverified_present = [k for k in cmd_keys if k in plan and verified_cmds.get(k) is not True]
+    meta_present = [k for k in meta_keys if k in plan]
+
     lines = [
-        "## Verified Pre-Analysis Brief (Grounded Recon & Test Mapping)",
+        "## Pre-Analysis Brief (Recon & Grounded Test Whitelist)",
         "",
-        "Pre-analysis sub-agents already inspected build/CI configs and mapped existing tests against the on-disk whitelist.",
-        "Reuse these mechanically verified settings and test selectors directly instead of re-scanning the repository:",
+        "Pre-analysis sub-agents inspected build/CI configs and mapped existing tests against the on-disk whitelist.",
     ]
-    if plan:
-        lines.append("")
-        lines.append("### Verified Build & Test Plan (`runner.yaml`)")
-        for key in ("build_tool", "root", "build_cwd", "build_command", "source_artifact", "interpreter", "test_cwd", "test_command", "protocols"):
-            if key in plan:
-                lines.append(f"- `{key}`: `{plan[key]}`")
+    if verified_present:
+        lines.extend([
+            "",
+            "### Verified Gradle Commands (`--dry-run` Verified)",
+            "Only the command(s) below were executed and verified via Gradle `--dry-run`:",
+        ])
+        for k in verified_present:
+            lines.append(f"- `{k}` [VERIFIED]: `{plan[k]}`")
+    if meta_present or unverified_present:
+        lines.extend([
+            "",
+            "### Candidate Build & Runner Settings (Unverified — Cross-Check Before Using)",
+            "Do NOT blindly trust unverified candidate commands below; cross-check project paths against `settings.gradle(.kts)` / `discover`:",
+        ])
+        for k in meta_present:
+            lines.append(f"- `{k}`: `{plan[k]}`")
+        for k in unverified_present:
+            reason = unverified_reasons.get(k) or "not verified by Gradle --dry-run"
+            lines.append(f"- `{k}` [UNVERIFIED — {reason}]: `{plan[k]}`")
     if behaviors:
         lines.append("")
         lines.append("### Grounded `behavior -> evidence.tests` Candidates")

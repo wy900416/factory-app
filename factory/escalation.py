@@ -181,6 +181,26 @@ def render_escalation_markdown(escalation: Escalation) -> str:
             "",
         ]
 
+    if escalation.details.get("conflict_files") or escalation.details.get("conflict_file"):
+        c_files = list(escalation.details.get("conflict_files") or [escalation.details["conflict_file"]])
+        lines += [
+            "## Conflicting Tier-2 Test Path(s)",
+            "",
+            f"- Associated behavior(s): `{escalation.details.get('conflict_behavior') or '-'}`",
+            *[f"- Test path: `{cf}`" for cf in c_files],
+            "",
+        ]
+
+    if escalation.details.get("diff_summary"):
+        lines += [
+            "## Conflicting Test Diff",
+            "",
+            "```diff",
+            str(escalation.details["diff_summary"]).rstrip(),
+            "```",
+            "",
+        ]
+
     if escalation.decisions:
         lines += ["## Decisions Required", ""]
         for dec in escalation.decisions:
@@ -195,14 +215,23 @@ def render_escalation_markdown(escalation: Escalation) -> str:
                     lines.append(f"  - {opt.detail}")
             lines.append("")
 
-    answer_flags = " ".join(f"--answer {dec.id}=A" for dec in escalation.decisions)
-    # Never suggest --accept-chg while open questions/decisions remain unresolved.
-    accept_flag = " --accept-chg" if (escalation.change_scope and not escalation.decisions) else ""
+    if escalation.reason == "TEST_CONFLICT":
+        c_files = list(
+            escalation.details.get("conflict_files")
+            or ([escalation.details["conflict_file"]] if escalation.details.get("conflict_file") else [])
+        )
+        edit_flags = " ".join(f"--approve-test-edit {cf}" for cf in c_files) or "--approve-test-edit <path>"
+        approve_cmd = f'factory approve {escalation.run_id} {edit_flags} --reason "..."'
+    else:
+        answer_flags = " ".join(f"--answer {dec.id}=A" for dec in escalation.decisions)
+        # Never suggest --accept-chg while open questions/decisions remain unresolved.
+        accept_flag = " --accept-chg" if (escalation.change_scope and not escalation.decisions) else ""
+        approve_cmd = f"factory approve {escalation.run_id} {answer_flags}{accept_flag}".replace("  ", " ").strip()
     lines += [
         "## How to Respond",
         "",
         "```bash",
-        f"factory approve {escalation.run_id} {answer_flags}{accept_flag}".replace("  ", " ").strip(),
+        approve_cmd,
         f"factory resume {escalation.run_id}",
         "```",
         "",
@@ -243,38 +272,85 @@ def load_escalation(run_dir: str | Path) -> Escalation | None:
 def build_test_conflict_escalation(
     run_id: str,
     *,
-    conflict_file: str,
+    conflict_file: str = "",
+    conflict_files: Sequence[str] = (),
     conflict_behavior: str,
     diff_summary: str = "",
+    behaviors_summary: Sequence[dict[str, Any]] = (),
+    change_scope: dict[str, Any] | None = None,
 ) -> Escalation:
-    """Create a structured `TEST_CONFLICT` Escalation for a Tier-2 existing test."""
+    """Create a structured `TEST_CONFLICT` Escalation for one or more Tier-2 existing tests."""
+    files = tuple(dict.fromkeys(
+        p.strip() for p in ([conflict_file] if conflict_file else []) + list(conflict_files) if p and p.strip()
+    ))
+    primary = files[0] if files else ""
+    decisions = tuple(
+        DecisionItem(
+            id=f"TC-{idx:03d}",
+            behavior=conflict_behavior,
+            question=f"Allow editing or removing existing Tier-2 test `{cf}`?",
+            options=(
+                DecisionOption(
+                    id="APPROVE",
+                    label=f"Approve via --approve-test-edit {cf} --reason '...'",
+                ),
+                DecisionOption(
+                    id="REJECT",
+                    label="Keep existing test untouched and fix implementation instead",
+                ),
+            ),
+        )
+        for idx, cf in enumerate(files, 1)
+    )
+    label_files = ", ".join(f"`{cf}`" for cf in files) or "`<unknown>`"
     return Escalation(
         run_id=run_id,
         reason="TEST_CONFLICT",
-        summary=f"Existing Tier-2 test `{conflict_file}` conflicts with `{conflict_behavior}`",
-        decisions=(
-            DecisionItem(
-                id="TC-001",
-                behavior=conflict_behavior,
-                question=f"Allow editing or removing existing Tier-2 test `{conflict_file}`?",
-                options=(
-                    DecisionOption(
-                        id="APPROVE",
-                        label=f"Approve via --approve-test-edit {conflict_file} --reason '...'",
-                    ),
-                    DecisionOption(
-                        id="REJECT",
-                        label="Keep existing test untouched and fix implementation instead",
-                    ),
-                ),
-            ),
-        ),
+        summary=f"Existing Tier-2 test {label_files} conflicts with `{conflict_behavior}`",
+        decisions=decisions,
+        change_scope=change_scope,
+        behaviors_summary=tuple(behaviors_summary),
         details={
-            "conflict_file": conflict_file,
+            "conflict_file": primary,
+            "conflict_files": list(files),
             "conflict_behavior": conflict_behavior,
             "diff_summary": diff_summary,
         },
     )
+
+
+def _infer_pack_metadata_for_chg(
+    repo: Path,
+    feature_id: str | None = None,
+) -> tuple[str, str, list[str]]:
+    """Infer `(pack@version, boundary@version, behavior_ids)` from `specs/` for valid CHG schema."""
+    candidates: list[Path] = []
+    if feature_id and (repo / "specs" / feature_id / "behaviors.yaml").is_file():
+        candidates.append(repo / "specs" / feature_id / "behaviors.yaml")
+    specs_dir = repo / "specs"
+    if specs_dir.is_dir():
+        for p in sorted(specs_dir.glob("*/behaviors.yaml")):
+            if p not in candidates:
+                candidates.append(p)
+    for beh_path in candidates:
+        try:
+            doc = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(doc, dict):
+            continue
+        pack_name = str(doc.get("pack") or "").strip()
+        version = str(doc.get("version") or "1").strip()
+        boundary = str(doc.get("boundary") or "").strip()
+        behs = [
+            str(b.get("id")).strip()
+            for b in (doc.get("behaviors") or [])
+            if isinstance(b, dict) and str(b.get("id") or "").strip()
+        ]
+        if pack_name and boundary and behs:
+            pack_ref = pack_name if "@" in pack_name else f"{pack_name}@{version}"
+            return pack_ref, boundary, behs
+    return "test-escalation@1", "system@1", []
 
 
 def record_approved_test_edit(
@@ -286,23 +362,38 @@ def record_approved_test_edit(
     approved_by: str = "",
     reason: str = "",
     approved_at: str | None = None,
+    feature_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append an `approved_test_edits` audit entry into `changes/CHG-*.yaml`."""
+    """Append an `approved_test_edits` audit entry into a schema-valid `accepted` `changes/CHG-*.yaml`."""
     from factory.models import utc_now_iso
 
     repo = Path(repo_root).resolve()
     chg_file = repo / change_rel_path
+    inferred_pack, inferred_boundary, inferred_behs = _infer_pack_metadata_for_chg(repo, feature_id)
+    parsed_conflict_behs = [b.strip() for b in conflict_behavior.split(",") if b.strip()]
+    fallback_behs = inferred_behs or parsed_conflict_behs or ["BEH-TEST-ESCALATION"]
+
     if chg_file.is_file():
         data = yaml.safe_load(chg_file.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict):
             raise ValueError(f"{change_rel_path}: must be a YAML mapping")
+        data.setdefault("change", Path(change_rel_path).stem)
+        if not data.get("pack"):
+            data["pack"] = inferred_pack
+        if not data.get("boundary"):
+            data["boundary"] = inferred_boundary
+        if not isinstance(data.get("behaviors"), list) or not data.get("behaviors"):
+            data["behaviors"] = fallback_behs
+        data["status"] = "accepted"
     else:
         chg_file.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "change": Path(change_rel_path).stem,
             "kind": "test-escalation",
+            "pack": inferred_pack,
+            "boundary": inferred_boundary,
             "status": "accepted",
-            "behaviors": [conflict_behavior] if conflict_behavior else [],
+            "behaviors": fallback_behs,
             "reason": reason or f"Approved Tier-2 test edit for {test_path}",
             "owner": approved_by or "unassigned",
             "declared_at": (approved_at or utc_now_iso())[:10],

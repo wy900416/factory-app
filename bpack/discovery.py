@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 _SKIP_DIRS = frozenset({
@@ -109,18 +109,200 @@ def _find_wrapper(mod_root: Path, ws: Path, names: tuple[str, ...]) -> tuple[Pat
     return None
 
 
-def _infer_module_root(ws: Path, target_path: Path) -> Path:
-    if target_path.is_dir():
-        return target_path.resolve()
-    cur = target_path.parent
+_MODULE_BUILD_MARKERS = ("pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "package.json")
+_GRADLE_PROJECT_DIR_RE = re.compile(
+    r"""project\s*\(\s*['"](:?[^'"$]+)['"]\s*\)\s*\.\s*projectDir\s*=\s*"""
+    r"""(?:new\s+File\s*\(\s*(?:(?:settingsDir|rootDir|rootProject\.projectDir)\s*,\s*)?|file\s*\(\s*)"""
+    r"""['"](?:\$(?:rootDir|settingsDir)/|\$\{(?:rootDir|settingsDir)\}/|\./)?([^'"$]+)['"]"""
+)
+_GRADLE_APPLY_FROM_RE = re.compile(
+    r"""apply\s*\(?\s*from\s*[:=]\s*(?:['"](?:\$(?:rootDir|settingsDir)/|\$\{(?:rootDir|settingsDir)\}/)?([^'"$]+)['"])"""
+)
+_GRADLE_INCLUDE_CALL_RE = re.compile(r"""\binclude(?:Flat)?\s*\(([^)]*)\)""", re.S)
+_GRADLE_STRING_LIT_RE = re.compile(r"""['"]([^'"$\r\n]+)['"]""")
+
+
+def _normalize_rel_dir(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/").strip("/")
+    if not cleaned or cleaned == ".":
+        return ""
+    if ".." in PurePosixPath(cleaned).parts:
+        return ""
+    return PurePosixPath(cleaned).as_posix()
+
+
+def parse_gradle_settings_projects(wdir: Path) -> tuple[dict[str, str], set[str], set[str], bool]:
+    """Parse `settings.gradle(.kts)` under `wdir`.
+
+    Returns `(rel_dir_to_project_path, declared_project_paths, string_literals, has_project_dir_remap)`.
+    """
+    texts: list[str] = []
+    visited: set[Path] = set()
+    queue: list[Path] = [wdir / f for f in ("settings.gradle", "settings.gradle.kts") if (wdir / f).is_file()]
+    while queue:
+        sf = queue.pop(0).resolve()
+        if sf in visited or not sf.is_file():
+            continue
+        visited.add(sf)
+        try:
+            clean = _strip_java_comments(sf.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        texts.append(clean)
+        for m in _GRADLE_APPLY_FROM_RE.finditer(clean):
+            rel_inc = _normalize_rel_dir(m.group(1))
+            if rel_inc:
+                inc_path = (wdir / rel_inc).resolve()
+                try:
+                    inc_path.relative_to(wdir.resolve())
+                except ValueError:
+                    continue
+                if inc_path.is_file():
+                    queue.append(inc_path)
+
+    if not texts:
+        return {}, set(), set(), False
+
+    combined = "\n".join(texts)
+    has_remap = ".projectDir" in combined
+    dir_to_proj: dict[str, str] = {}
+    declared: set[str] = set()
+    literals: set[str] = set()
+
+    for m in _GRADLE_STRING_LIT_RE.finditer(combined):
+        lit = m.group(1).strip()
+        if lit:
+            literals.add(lit)
+
+    # 1. Explicit `project(':foo').projectDir = file('src/application/foo')`
+    for m in _GRADLE_PROJECT_DIR_RE.finditer(combined):
+        proj = ":" + m.group(1).strip().lstrip(":")
+        rel_dir = _normalize_rel_dir(m.group(2))
+        if proj != ":" and rel_dir:
+            dir_to_proj[rel_dir] = proj
+            declared.add(proj)
+
+    # 2. Parenthesized `include(":a", ":b")` (single or multi-line)
+    for m in _GRADLE_INCLUDE_CALL_RE.finditer(combined):
+        for tok in _GRADLE_STRING_LIT_RE.findall(m.group(1)):
+            clean_tok = tok.strip().lstrip(":")
+            if clean_tok and "/" not in clean_tok and "\\" not in clean_tok:
+                declared.add(f":{clean_tok}")
+
+    # 3. Unparenthesized Groovy `include ':a', ':b'` (with optional trailing-comma continuation)
+    lines = combined.splitlines()
+    idx = 0
+    while idx < len(lines):
+        ln = lines[idx].strip()
+        m = re.match(r"^include(Flat)?\b(?!\s*\()(.*)$", ln)
+        if m:
+            is_flat = bool(m.group(1))
+            chunk = m.group(2)
+            while chunk.rstrip().endswith(",") and idx + 1 < len(lines):
+                idx += 1
+                chunk += " " + lines[idx].strip()
+            for tok in _GRADLE_STRING_LIT_RE.findall(chunk):
+                clean_tok = tok.strip().lstrip(":")
+                if clean_tok and "/" not in clean_tok and "\\" not in clean_tok:
+                    proj = f":{clean_tok}"
+                    declared.add(proj)
+                    if is_flat:
+                        dir_to_proj.setdefault(clean_tok, proj)
+        idx += 1
+
+    # 4. Helper calls pairing a project identifier with an existing relative directory on one line
+    #    e.g. `includeModule(':pt-taiwan-reportSubmissionService', 'src/application/pt-taiwan-reportSubmissionService')`
+    for ln in lines:
+        if "include" not in ln and "module" not in ln.lower() and "project" not in ln.lower():
+            continue
+        lits = [s.strip() for s in _GRADLE_STRING_LIT_RE.findall(ln) if s.strip()]
+        if len(lits) == 2:
+            a, b = lits
+            if ("/" in b and "/" not in a) or ("/" in a and "/" not in b):
+                proj_raw, dir_raw = (a, b) if "/" in b else (b, a)
+                rel_dir = _normalize_rel_dir(dir_raw)
+                proj_clean = proj_raw.lstrip(":")
+                if rel_dir and proj_clean and " " not in proj_clean and (wdir / rel_dir).is_dir():
+                    proj = f":{proj_clean}"
+                    dir_to_proj.setdefault(rel_dir, proj)
+                    declared.add(proj)
+
+    return dir_to_proj, declared, literals, has_remap
+
+
+def resolve_gradle_project_path(wdir: Path, mod: Path) -> str:
+    """Resolve the logical Gradle project path (e.g. `:pt-taiwan-reportSubmissionService`) for `mod`."""
+    wdir_res, mod_res = wdir.resolve(), mod.resolve()
+    if mod_res == wdir_res:
+        return ""
+    if not any((wdir_res / f).is_file() for f in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")):
+        return ""
+    rel_parts = mod_res.relative_to(wdir_res).parts
+    rel_posix = "/".join(rel_parts)
+    colon_rel = ":" + ":".join(rel_parts)
+
+    dir_to_proj, declared, literals, has_remap = parse_gradle_settings_projects(wdir_res)
+    if rel_posix in dir_to_proj:
+        return dir_to_proj[rel_posix]
+    if colon_rel in declared:
+        return colon_rel
+    leaf_proj = f":{mod_res.name}"
+    if leaf_proj in declared:
+        return leaf_proj
+    suffix_matches = sorted(p for p in declared if p.endswith(f":{mod_res.name}"))
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    if has_remap and len(rel_parts) >= 2:
+        parent_rel = "/".join(rel_parts[:-1])
+        norm_lits = {_normalize_rel_dir(x) for x in literals}
+        if parent_rel in norm_lits:
+            return leaf_proj
+    return colon_rel
+
+
+def infer_module_root(ws: Path, target_path: Path) -> Path:
+    """Resolve a module root directory whether `target_path` points to `<module>`, `<module>/src/main/java`, or a file."""
+    ws_res = ws.resolve()
+    cur = target_path if (target_path.exists() and target_path.is_dir()) else target_path.parent
     while not cur.exists() and cur.parent != cur:
         cur = cur.parent
-    for d in _ancestors_up_to(cur.resolve(), ws.resolve()):
-        if any((d / m).exists() for m in ("pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "package.json")):
+    cur_res = cur.resolve()
+    if cur_res == ws_res:
+        return ws_res
+
+    settings_dirs: set[str] = set()
+    for anc in reversed(_ancestors_up_to(cur_res, ws_res)):
+        if any((anc / f).is_file() for f in ("settings.gradle", "settings.gradle.kts")):
+            d2p, _, _, _ = parse_gradle_settings_projects(anc)
+            for rel_dir in d2p:
+                cand = (anc / rel_dir).resolve()
+                settings_dirs.add(str(cand))
+            break
+
+    src_or_build_parent: Path | None = None
+    for d in _ancestors_up_to(cur_res, ws_res):
+        if d != ws_res and d.name in ("src", "target", "build", "dist", "out") and d.parent != d:
+            if src_or_build_parent is None:
+                src_or_build_parent = d.parent
+            continue
+        if str(d) in settings_dirs:
             return d
-        if d.name in ("target", "build", "dist", "out") and d.parent != d:
-            return d.parent
-    return target_path.parent.resolve() if target_path.parent.exists() else ws.resolve()
+        if any((d / m).is_file() for m in _MODULE_BUILD_MARKERS):
+            if d == ws_res and src_or_build_parent is not None and src_or_build_parent != ws_res:
+                return src_or_build_parent
+            return d
+        if d != ws_res and ((d / "src" / "main").is_dir() or (d / "src" / "test").is_dir()):
+            return d
+
+    if src_or_build_parent is not None:
+        return src_or_build_parent
+    if target_path.exists() and target_path.is_dir():
+        return target_path.resolve()
+    return target_path.parent.resolve() if target_path.parent.exists() else ws_res
+
+
+def _infer_module_root(ws: Path, target_path: Path) -> Path:
+    return infer_module_root(ws, target_path)
 
 
 def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str, Any]:
@@ -147,7 +329,7 @@ def discover_build_environment(workspace_root: Path, mod_root: Path) -> dict[str
         if wrap:
             wdir, wname = wrap
             build_cwd, wrapper = _rel_posix_safe(wdir, ws), f"./{wname}"
-            gpath = (":" + ":".join(mod.relative_to(wdir).parts)) if (mod != wdir and any((wdir / f).is_file() for f in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"))) else ""
+            gpath = resolve_gradle_project_path(wdir, mod)
         else:
             build_cwd, wrapper, gpath = rel_mod, "gradle", ""
         jtask = f"{gpath}:{base_jar}" if gpath else base_jar
