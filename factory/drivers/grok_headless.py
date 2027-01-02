@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Sequence
 
-from factory.drivers.base import AgentResult, AgentTask, run_subprocess_driver
+from factory.drivers.base import AgentResult, AgentTask, DriverPolicyError, run_subprocess_driver
 
 
 def _parse_grok_output(stdout: str, stderr: str) -> tuple[str, dict[str, Any] | None]:
@@ -51,13 +51,22 @@ class GrokHeadlessDriver:
         self.output_format = opts.get("output_format", output_format)
         raw_extra = opts.get("extra_args", extra_args)
         self.extra_args = tuple(str(x) for x in raw_extra) if raw_extra else ()
+        raw_ro = opts.get("readonly_args")
+        self.readonly_args = tuple(str(x) for x in raw_ro) if raw_ro else ()
 
     def build_command(self, task: AgentTask) -> list[str]:
+        if not task.tool_policy.allow_write and not self.readonly_args and not task.tool_policy.sandbox_runner:
+            raise DriverPolicyError(
+                "grok-headless cannot enforce read-only ToolPolicy natively; "
+                "configure `drivers.options.grok-headless.readonly_args` or `policy.sandbox_runner`"
+            )
         cmd = [self.executable, "-p", task.prompt, "--directory", str(task.workdir)]
         if self.output_format:
             cmd += ["--output-format", str(self.output_format)]
         if self.model:
             cmd += ["--model", str(self.model)]
+        if not task.tool_policy.allow_write and self.readonly_args:
+            cmd.extend(self.readonly_args)
         cmd.extend(self.extra_args)
         return cmd
 

@@ -893,6 +893,7 @@ def build_discover_prompt(
     source: str | None = None,
     *,
     root: str | Path | None = None,
+    include_repo_index: bool = True,
 ) -> str:
     src_note = (
         f"Target implementation / subproject: `{source}`\n"
@@ -902,40 +903,25 @@ def build_discover_prompt(
         else ""
     )
     surface_block = ""
-    if root is not None:
-        from bpack.discovery import discover_test_inventory
+    if root is not None and include_repo_index:
+        from bpack.discovery import build_repo_index
 
-        inv = discover_test_inventory(root, source)
+        idx = build_repo_index(root, source)
         blocks: list[str] = []
-        bi = inv.get("build") or {}
-        if bi:
-            b_lines = [
-                "### Auto-Discovered Build, Wrapper & JUnit Report Settings",
-                "",
-                "Reuse these deterministic settings in `runner.yaml` instead of guessing wrappers, subproject paths, or `build/`/`target/` directories:",
-                f"- `build_tool`: `{bi.get('build_tool', '')}` (wrapper: `{bi.get('wrapper', '')}`)",
-                f"- `root`: `{bi.get('root', '.')}`",
-                f"- `build_cwd`: `{bi.get('build_cwd', '.')}`",
-                f"- `build`: `{bi.get('suggested_build_cmd', [])}`",
-                f"- `source`: `{bi.get('suggested_source', '')}`",
-                "- `interpreter`: `[\"java\", \"-jar\"]`",
-                f"- `test_cwd`: `{bi.get('test_cwd', '.')}`",
-                f"- `test_command`: `{bi.get('suggested_test_cmd', [])}`",
-                f"- JUnit XML report directories (auto-discovered recursively; `report_path` optional): `{bi.get('junit_report_dirs', [])}`",
-            ]
-            if bi.get("artifact_candidates"):
-                b_lines.append(f"- Existing runnable JAR candidates: `{bi['artifact_candidates']}`")
-            if bi.get("extra_test_tasks"):
-                b_lines.append(f"- Detected integration test task(s): `{bi['extra_test_tasks']}`")
-            blocks.append("\n".join(b_lines))
-        if inv.get("test_classes"):
-            t_lines = ["## Discovered Test Inventory (Candidate Selectors)", ""]
-            for tc in inv["test_classes"][:80]:
-                tags = f" tags={tc['tags']}" if tc.get("tags") else ""
-                mnames = [m["name"] for m in (tc.get("methods") or []) if m.get("name")]
-                m_preview = ", ".join(mnames[:12]) + (f", ... (+{len(mnames) - 12})" if len(mnames) > 12 else "")
-                t_lines.append(f"- `{tc['name']}` (`{tc.get('path', '')}`){tags}: [{m_preview}]")
-            blocks.append("\n".join(t_lines))
+        meta_lines: list[str] = []
+        if idx.wrappers:
+            meta_lines.append(f"- Wrapper scripts: `{list(idx.wrappers)}`")
+        if idx.build_files:
+            meta_lines.append(f"- Build files: `{list(idx.build_files[:40])}`")
+        if idx.ci_files:
+            meta_lines.append(f"- CI workflows: `{list(idx.ci_files[:20])}`")
+        if meta_lines:
+            blocks.append("## Repository File Index (Facts Only)\n\n" + "\n".join(meta_lines))
+        if idx.candidate_test_files:
+            preview = [f"- `{p}`" for p in idx.candidate_test_files[:80]]
+            if len(idx.candidate_test_files) > 80:
+                preview.append(f"- ... (+{len(idx.candidate_test_files) - 80} more test files)")
+            blocks.append("## Candidate Test Files (RepoIndex)\n\n" + "\n".join(preview))
         if blocks:
             surface_block = "\n\n".join(blocks) + "\n\n"
     source_example = source or "src/app.py"

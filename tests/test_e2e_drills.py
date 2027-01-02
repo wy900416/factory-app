@@ -107,6 +107,27 @@ prompt_text = Path(os.environ["FACTORY_PROMPT_FILE"]).read_text(encoding="utf-8"
 def save_state():
     state_file.write_text(json.dumps(st), encoding="utf-8")
 
+if role == "recon":
+    print(json.dumps({
+        "schema_version": 2,
+        "build_tool": "python",
+        "target_modules": ["taskhub"],
+        "modules": [{
+            "name": "taskhub",
+            "root": ".",
+            "build_file": "",
+            "build_tool": "python",
+            "source_roots": ["src"],
+            "test_roots": [],
+            "source_artifact": "src/taskhub.py",
+        }],
+        "excluded_test_paths": [],
+        "docs": [],
+        "protocols": ["http"],
+        "evidence": [{"path": "src/taskhub.py", "reason": "HTTP + SQLite service entry"}],
+    }))
+    sys.exit(0)
+
 if role == "contract":
     if "ADOPT Mode" in prompt_text:
         # Brownfield baseline contract for 001
@@ -762,7 +783,7 @@ class Phase3EndToEndDrillTests(unittest.TestCase):
         cfg["drivers"] = {
             "contract": "script",
             "coding": "script",
-            "options": {"script": {"command": [sys.executable, str(agent_script), str(agent_state)]}},
+            "options": {"script": {"command": [sys.executable, str(agent_script), str(agent_state)], "readonly_safe": True}},
         }
         cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 

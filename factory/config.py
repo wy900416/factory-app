@@ -108,6 +108,7 @@ class PolicyConfig:
     gradle_max_workers: int | None = None
     gradle_no_daemon: bool = False
     runner_max_workers: int | None = None
+    allow_local_unisolated_dry_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +125,7 @@ class PolicyConfig:
             "gradle_max_workers": self.gradle_max_workers,
             "gradle_no_daemon": self.gradle_no_daemon,
             "runner_max_workers": self.runner_max_workers,
+            "allow_local_unisolated_dry_run": self.allow_local_unisolated_dry_run,
         }
 
 
@@ -232,6 +234,7 @@ _KNOWN_POLICY_KEYS: frozenset[str] = frozenset({
     "gradle_max_workers",
     "gradle_no_daemon",
     "runner_max_workers",
+    "allow_local_unisolated_dry_run",
 })
 
 
@@ -299,6 +302,9 @@ def _parse_policy(raw: Any) -> PolicyConfig:
             raise ConfigError(
                 f"policy.runner_max_workers: expected integer >= 1 or null, got {runner_max_workers!r}"
             )
+    allow_local_dry = raw.get("allow_local_unisolated_dry_run", False)
+    if not isinstance(allow_local_dry, bool):
+        raise ConfigError("policy.allow_local_unisolated_dry_run: must be a boolean")
     return PolicyConfig(
         protected_extra=protected_extra,
         tier1_extra=tier1_extra,
@@ -313,6 +319,7 @@ def _parse_policy(raw: Any) -> PolicyConfig:
         gradle_max_workers=gradle_max_workers,
         gradle_no_daemon=gradle_no_daemon,
         runner_max_workers=runner_max_workers,
+        allow_local_unisolated_dry_run=allow_local_dry,
     )
 
 

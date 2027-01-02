@@ -112,28 +112,39 @@ def is_tier2_path(
 
 
 def load_manifest_tier1_files(root: Path, ref: str | None = None) -> list[str]:
+    tier1_files: set[str] = set()
+    docs: list[Any] = []
     if ref:
-        raw = _file_at_ref(root, ref, "tests/frozen/manifest.json")
-        if raw is None:
-            return []
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return []
+        cand_paths = [
+            p for p in _paths_at_ref(root, ref, "tests/frozen")
+            if p == "tests/frozen/manifest.json"
+            or (p.startswith("tests/frozen/") and p.count("/") == 2 and p.endswith(".manifest.json"))
+        ]
+        for rel in cand_paths:
+            raw = _file_at_ref(root, ref, rel)
+            if raw is None:
+                continue
+            try:
+                docs.append(json.loads(raw.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
     else:
-        mf = root / "tests" / "frozen" / "manifest.json"
-        if not mf.is_file():
-            return []
-        try:
-            data = json.loads(mf.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-    if not isinstance(data, dict) or data.get("schema_version") != 2:
-        return []
-    digests = data.get("tier1_digests")
-    if not isinstance(digests, dict):
-        return []
-    return sorted(str(k).replace("\\", "/") for k in digests)
+        frozen_dir = root / "tests" / "frozen"
+        if frozen_dir.is_dir():
+            for mf in sorted(frozen_dir.iterdir()):
+                if not mf.is_file():
+                    continue
+                if mf.name == "manifest.json" or mf.name.endswith(".manifest.json"):
+                    try:
+                        docs.append(json.loads(mf.read_text(encoding="utf-8")))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+    for data in docs:
+        if isinstance(data, dict) and data.get("schema_version") == 2:
+            digests = data.get("tier1_digests")
+            if isinstance(digests, dict):
+                tier1_files.update(str(k).replace("\\", "/") for k in digests)
+    return sorted(tier1_files)
 
 
 def _normalize_approved_edit_path(

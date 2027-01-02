@@ -87,12 +87,14 @@ def build_contract_summary(
         for beh in (pack.get("behaviors") or []) if isinstance(pack, dict) else []:
             if not isinstance(beh, dict):
                 continue
+            ev = beh.get("evidence") if isinstance(beh.get("evidence"), dict) else {}
+            ev_items = list(ev.get("tests") or ev.get("examples") or beh.get("examples") or [])
             behaviors_summary.append(
                 {
                     "id": str(beh.get("id") or ""),
                     "title": str(beh.get("title") or beh.get("then") or ""),
                     "requirements": list(beh.get("requirements") or []),
-                    "examples": list(beh.get("examples") or []),
+                    "examples": ev_items,
                 }
             )
 
@@ -131,6 +133,40 @@ def render_escalation_markdown(escalation: Escalation) -> str:
         f"- **Created:** {escalation.created_at}",
         "",
     ]
+
+    adopt_rev = escalation.details.get("adopt_review")
+    if isinstance(adopt_rev, dict):
+        plan_rev = adopt_rev.get("recon_plan") or {}
+        runner_rev = adopt_rev.get("runner_mapping") or {}
+        lines += [
+            "## Pending Execution Approval (Statically Validated — Not Yet Executed)",
+            "",
+            f"- Command status: `{plan_rev.get('command_status', 'structurally_valid')}`",
+            f"- Target module(s): `{plan_rev.get('target_modules', [])}` (`build_tool={plan_rev.get('build_tool', '-')}`)",
+        ]
+        for k in ("build", "build_cwd", "test_command", "test_cwd", "source", "interpreter"):
+            if k in runner_rev:
+                lines.append(f"- `runner.{k}`: `{runner_rev[k]}`")
+        lines.append("")
+
+        excl_list = plan_rev.get("excluded_test_paths") or []
+        out_scope = plan_rev.get("out_of_target_scope_tests") or 0
+        if excl_list or out_scope:
+            lines += ["## Excluded Test Paths (Audit Highlight)", ""]
+            for ex in excl_list:
+                if isinstance(ex, dict):
+                    lines.append(f"- `{ex.get('path', '-')}`: **{ex.get('reason', '-')}**")
+            if out_scope:
+                lines.append(f"- Out-of-target-scope tests in repo: `{out_scope}` file(s)")
+            lines.append("")
+
+        gap_list = adopt_rev.get("gaps") or []
+        if gap_list:
+            lines += ["## Identified Test Gaps", ""]
+            for g in gap_list:
+                if isinstance(g, dict):
+                    lines.append(f"- [GAP] (`{g.get('module', '-')}`) {g.get('title', '-')}")
+            lines.append("")
 
     if escalation.change_scope:
         scope = escalation.change_scope

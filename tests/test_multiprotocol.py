@@ -515,9 +515,8 @@ class TestBehaviorComparatorsSchemasAndAdoptReplay(unittest.TestCase):
             orch = Orchestrator(
                 repo, cfg, contract_driver=CallbackDriver(contract_fn, name="mock-contract"),
             )
-            state = orch.run_adopt(source="src/app.py")
-            self.assertEqual(state.status, "waiting_human", state.last_error)
-            self.assertEqual(state.escalation_reason, "chg_approval")
+            state = orch.run_adopt(source="src/app.py", auto_approve=True)
+            self.assertEqual(state.status, "delivered", state.last_error)
             self.assertEqual(len(seen_prompts), 2)
             self.assertIn("Baseline Verification Failed (check)", seen_prompts[1])
             self.assertIn("WRONG", seen_prompts[1])

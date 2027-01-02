@@ -7,7 +7,13 @@ import sys
 import time
 from typing import Any, Callable, Sequence
 
-from factory.drivers.base import AgentResult, AgentTask, run_subprocess_driver
+from factory.drivers.base import (
+    AgentResult,
+    AgentTask,
+    DriverPolicyError,
+    _default_transcript_path,
+    run_subprocess_driver,
+)
 
 
 class ScriptDriver:
@@ -32,17 +38,20 @@ class ScriptDriver:
         else:
             self.command = ()
         self.vendor = str(opts.get("vendor") or vendor)
+        self.readonly_safe = bool(opts.get("readonly_safe", False))
         if opts.get("name"):
             self.name = str(opts["name"])
 
     def run(self, task: AgentTask) -> AgentResult:
         if not self.command:
             raise ValueError("ScriptDriver requires `command` option")
-        prompt_file = (
-            task.transcript_path.with_suffix(".prompt.md")
-            if task.transcript_path is not None
-            else task.workdir / f".factory-prompt-{task.role}.md"
-        )
+        if not task.tool_policy.allow_write and not self.readonly_safe and not task.tool_policy.sandbox_runner:
+            raise DriverPolicyError(
+                "script driver cannot guarantee read-only ToolPolicy without "
+                "`drivers.options.script.readonly_safe: true` or `policy.sandbox_runner`"
+            )
+        t_base = _default_transcript_path(task)
+        prompt_file = t_base.with_suffix(".prompt.md")
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text(task.prompt, encoding="utf-8", newline="\n")
 
@@ -74,15 +83,19 @@ class CallbackDriver:
         *,
         name: str = "callback",
         vendor: str = "mock",
+        supports_readonly: bool = True,
     ) -> None:
         self._fn = fn
         self.name = name
         self.vendor = vendor
+        self.supports_readonly = supports_readonly
         self.calls: list[AgentTask] = []
 
     def run(self, task: AgentTask) -> AgentResult:
+        if not task.tool_policy.allow_write and not self.supports_readonly and not task.tool_policy.sandbox_runner:
+            raise DriverPolicyError(f"driver {self.name!r} does not support read-only ToolPolicy")
         self.calls.append(task)
-        transcript_path = task.transcript_path or (task.workdir / f".factory-transcript-{task.role}.log")
+        transcript_path = _default_transcript_path(task)
         transcript_path.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         outcome = self._fn(task)

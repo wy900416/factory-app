@@ -24,13 +24,15 @@ from bpack.test_adapter import (
     detect_compile_ok,
 )
 from bpack.validate import validate_pack
+from bpack.discovery import build_repo_index
 from factory.adopt import (
+    AdoptModule,
     BehaviorCandidate,
-    build_adopt_inventory,
     extract_module_behaviors,
-    inject_junit_tag,
+    materialize_adopt_contract_draft,
     merge_and_assign_ids,
-    verify_tag_only_diff,
+    resolve_runner_mapping,
+    validate_recon_plan,
 )
 from factory.config import FactoryConfig, load_config
 from factory.models import RunState
@@ -376,35 +378,61 @@ class TestPhase1RetryAndAdopt(unittest.TestCase):
                 orch.resume("run-001", retry=True)
             self.assertIn("frozen_test_failed", str(ctx.exception))
 
-    def test_adopt_stateless_pipeline_and_tag_only_diff(self) -> None:
+    def test_adopt_stateless_pipeline_and_contract_draft_materialization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            base = _init_repo(repo)
-            inv = build_adopt_inventory(repo)
-            self.assertEqual(len(inv.modules), 1)
-            self.assertTrue(any("OrderServiceTest.java" in p for p in inv.test_files))
+            _init_repo(repo)
+            (repo / "src" / "main" / "java").mkdir(parents=True, exist_ok=True)
+            (repo / "gradlew").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            idx = build_repo_index(repo)
+            self.assertTrue(any("OrderServiceTest.java" in p for p in idx.candidate_test_files))
 
-            cands = extract_module_behaviors(inv.modules[0])
-            cands.append(BehaviorCandidate(module=inv.modules[0].name, title="Missing test", is_gap=True))
+            plan = validate_recon_plan(
+                repo,
+                {
+                    "schema_version": 2,
+                    "build_tool": "gradle",
+                    "target_modules": ["app"],
+                    "modules": [{
+                        "name": "app",
+                        "root": ".",
+                        "build_file": "build.gradle",
+                        "build_tool": "gradle",
+                        "source_roots": ["src/main/java"],
+                        "test_roots": ["src/test/java"],
+                        "test_command": ["./gradlew", "test"],
+                        "test_cwd": ".",
+                    }],
+                    "excluded_test_paths": [],
+                    "docs": [],
+                    "protocols": ["http"],
+                    "evidence": [{"path": "build.gradle", "reason": "root build"}],
+                },
+                repo_index=idx,
+            )
+            mod = AdoptModule("app", ".", idx.candidate_test_files)
+            cands = extract_module_behaviors(mod, repo_root=repo)
+            cands.append(BehaviorCandidate(module="app", title="Missing test", is_gap=True))
             behaviors, gaps = merge_and_assign_ids(cands)
             self.assertEqual(len(behaviors), 2)
             self.assertEqual(len(gaps), 1)
             self.assertEqual(behaviors[0]["evidence"]["kind"], "test")
 
-            test_path = repo / "src" / "test" / "java" / "com" / "acme" / "OrderServiceTest.java"
-            changed = inject_junit_tag(test_path, "BEH-001", target_method="createOrder")
-            self.assertTrue(changed)
-            ok, errs = verify_tag_only_diff(repo, base)
-            self.assertTrue(ok, f"unexpected errors: {errs}")
-
-            # Tampering with a method body fails tag-only verification
-            test_path.write_text(
-                test_path.read_text(encoding="utf-8").replace("void createOrder() {}", "void createOrder() { /* hack */ }"),
-                encoding="utf-8",
+            runner_map = resolve_runner_mapping(plan)
+            locked = materialize_adopt_contract_draft(
+                repo,
+                "001-order",
+                "CHG-1",
+                owner="tony",
+                pre={
+                    "recon_plan": plan.to_dict(),
+                    "runner_mapping": runner_map,
+                    "behaviors": behaviors,
+                    "gaps": gaps,
+                },
             )
-            ok2, errs2 = verify_tag_only_diff(repo, base)
-            self.assertFalse(ok2)
-            self.assertTrue(errs2)
+            self.assertEqual(locked["runner_locked"]["test_command"], ["./gradlew", "test"])
+            self.assertTrue((repo / "specs" / "001-order" / "behaviors.yaml").is_file())
 
 
 if __name__ == "__main__":

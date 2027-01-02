@@ -378,14 +378,34 @@ class GateRunner:
             raise GateExecutionError(f"bp prompt failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return proc.stdout
 
-    def discover(self, root: str | Path, feature: str, *, source: str | None = None) -> str:
+    def discover(
+        self,
+        root: str | Path,
+        feature: str,
+        *,
+        source: str | None = None,
+        include_repo_index: bool = True,
+    ) -> str:
         argv = ["discover", "--root", str(Path(root).resolve()), "--feature", feature]
         if source:
             argv += ["--source", source]
+        if not include_repo_index:
+            argv.append("--no-index")
         proc = self._run_bp(argv)
         if proc.returncode != 0:
             raise GateExecutionError(f"bp discover failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
         return proc.stdout
+
+    def discover_index(self, root: str | Path, *, source: str | None = None) -> dict[str, Any]:
+        argv = ["discover", "--root", str(Path(root).resolve()), "--json"]
+        if source:
+            argv += ["--source", source]
+        proc = self._run_bp(argv)
+        if proc.returncode != 0:
+            raise GateExecutionError(
+                f"bp discover --json failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+        return self._parse_json(proc, "discover --json")
 
     def freeze(
         self,

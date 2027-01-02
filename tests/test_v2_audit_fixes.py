@@ -13,9 +13,10 @@ from unittest.mock import patch
 import yaml
 
 from bpack.cli import main as bp_main
-from bpack.discovery import discover_test_inventory
+from bpack.discovery import RepoIndex, build_repo_index
 from bpack.protect import report as protect_report
-from factory.adopt import format_pre_analysis_brief, validate_recon_plan
+from factory.adopt import ReconValidationError, format_pre_analysis_brief, resolve_runner_mapping, validate_recon_plan
+from factory.config import ConfigError
 from factory.cli import main as factory_main
 from factory.config import ConfigError, FactoryConfig, PolicyConfig, init_config_file, load_config
 from factory.drivers.base import AgentTask
@@ -310,28 +311,15 @@ class AuditRemediationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        inv_from_mod_root = discover_test_inventory(
-            repo, source="src/application/pt-taiwan-reportSubmissionService",
-        )
-        inv_from_src_main = discover_test_inventory(
+        idx = build_repo_index(
             repo, source="src/application/pt-taiwan-reportSubmissionService/src/main/java",
         )
+        self.assertEqual(
+            idx.target_source,
+            "src/application/pt-taiwan-reportSubmissionService/src/main/java",
+        )
+        self.assertEqual(len(idx.candidate_test_files), 10)
 
-        # F-02: Both entry points discover the exact same 9 classes & 71 methods, excluding sibling modules!
-        self.assertEqual(inv_from_src_main["root"], "src/application/pt-taiwan-reportSubmissionService")
-        self.assertEqual(inv_from_src_main, inv_from_mod_root)
-        self.assertEqual(len(inv_from_src_main["test_classes"]), 9)
-        total_methods = sum(len(c["methods"]) for c in inv_from_src_main["test_classes"])
-        self.assertEqual(total_methods, 71)
-        self.assertTrue(all("JapanOrderTest" not in c["name"] for c in inv_from_src_main["test_classes"]))
-
-        # F-03: Logical Gradle project path is `:pt-taiwan-reportSubmissionService`, NOT `:src:application:...`!
-        build = inv_from_src_main["build"]
-        self.assertEqual(build["gradle_project_path"], ":pt-taiwan-reportSubmissionService")
-        self.assertEqual(build["suggested_build_cmd"], ["./gradlew", ":pt-taiwan-reportSubmissionService:bootJar"])
-        self.assertEqual(build["suggested_test_cmd"], ["./gradlew", ":pt-taiwan-reportSubmissionService:test"])
-
-        # Verify `bp discover --json` CLI returns the exact same inventory for `.../src/main/java`
         buf = io.StringIO()
         with patch("sys.stdout", buf):
             rc = bp_main([
@@ -340,12 +328,36 @@ class AuditRemediationTests(unittest.TestCase):
                 "--json",
             ])
         self.assertEqual(rc, 0)
-        cli_inv = json.loads(buf.getvalue())
-        self.assertEqual(len(cli_inv["test_classes"]), 9)
-        self.assertEqual(cli_inv["build"]["suggested_test_cmd"], ["./gradlew", ":pt-taiwan-reportSubmissionService:test"])
+        cli_idx = RepoIndex.from_dict(json.loads(buf.getvalue()))
+        self.assertEqual(cli_idx, idx)
+
+        plan = validate_recon_plan(
+            repo,
+            {
+                "schema_version": 2,
+                "build_tool": "gradle",
+                "target_modules": ["pt-taiwan-reportSubmissionService"],
+                "modules": [{
+                    "name": "pt-taiwan-reportSubmissionService",
+                    "root": "src/application/pt-taiwan-reportSubmissionService",
+                    "build_file": "src/application/pt-taiwan-reportSubmissionService/build.gradle",
+                    "build_tool": "gradle",
+                    "source_roots": ["src/application/pt-taiwan-reportSubmissionService/src/main/java"],
+                    "test_roots": ["src/application/pt-taiwan-reportSubmissionService/src/test/java"],
+                    "build_command": ["./gradlew", ":pt-taiwan-reportSubmissionService:bootJar"],
+                    "test_command": ["./gradlew", ":pt-taiwan-reportSubmissionService:test"],
+                }],
+                "excluded_test_paths": [],
+                "docs": [],
+                "protocols": ["http"],
+                "evidence": [{"path": "settings.gradle", "reason": "projectDir mapping"}],
+            },
+            repo_index=idx,
+        )
+        self.assertEqual(plan.out_of_target_scope_tests, 1)
 
     # ------------------------------------------------------------------
-    # F-04 (P1): Default config (`drivers.recon: None`, `contract: copilot-headless`) triggers Recon
+    # F-04 (P1): Default config triggers mandatory Recon; `pre_analyze=False` fails closed in ADOPT
     # ------------------------------------------------------------------
     def test_f04_default_copilot_triggers_recon_explicit_overrides_and_cache_reused(self) -> None:
         repo = init_git_repo(self.tw.tmp / "f04-repo")
@@ -362,44 +374,45 @@ class AuditRemediationTests(unittest.TestCase):
                 if task.role == "recon":
                     if task.prompt.startswith("# Repo Recon Sub-Agent"):
                         return 0, json.dumps({
+                            "schema_version": 2,
                             "build_tool": "python",
-                            "root": ".",
+                            "target_modules": ["root"],
+                            "modules": [{
+                                "name": "root",
+                                "root": ".",
+                                "build_file": "",
+                                "build_tool": "python",
+                                "source_roots": ["src"],
+                                "test_roots": ["tests"],
+                                "test_command": ["pytest", "tests"],
+                                "source_artifact": "src/app.py",
+                            }],
+                            "excluded_test_paths": [],
+                            "docs": [],
                             "protocols": ["cli"],
-                            "modules": [{"name": "root", "root": "."}],
+                            "evidence": [{"path": "src/app.py", "reason": "CLI entrypoint"}],
                         })
                     return 0, json.dumps([
-                        {"title": "Echo CLI argument", "requirements": ["FR-001"], "tests": ["tests/test_app.py#test_echo"]}
+                        {"title": "Echo CLI argument", "requirements": ["FR-001"], "tests": ["tests/test_app.py"]}
                     ])
-                # Contract agent: fail attempt 1 (missing `title`) to verify attempt 2 reuses `pre-analysis.json` cache!
-                contract_calls = sum(1 for _, r in roles_called if r == "contract")
-                fid = next(p.name for p in (task.workdir / "specs").iterdir() if p.is_dir() and p.name.startswith("001-"))
-                write_sample_contract(task.workdir, fid, change_status="proposed")
-                if contract_calls == 1:
-                    beh_file = task.workdir / "specs" / fid / "behaviors.yaml"
-                    bdoc = yaml.safe_load(beh_file.read_text(encoding="utf-8"))
-                    bdoc["behaviors"][0].pop("title", None)
-                    beh_file.write_text(yaml.safe_dump(bdoc, sort_keys=False), encoding="utf-8")
-                return 0, "wrote contract"
+                return 0, "unused"
 
             return CallbackDriver(_fn, name=driver_name)
 
-        # Default configuration: `drivers.recon = None`, `drivers.contract = "copilot-headless"`, `pre_analyze = True`
-        cfg_default = _make_cfg(repo, verify_discriminating=True, pre_analyze=True)
+        cfg_default = _make_cfg(repo, verify_discriminating=False, pre_analyze=True)
         self.assertIsNone(cfg_default.drivers.recon)
         self.assertTrue(cfg_default.policy.pre_analyze)
 
         with patch("factory.orchestrator.create_driver", side_effect=lambda name, _cfg: make_fake_driver(name)):
             orch = Orchestrator(repo, cfg_default)
-            st = orch.run_adopt(source="src/app.py", auto_approve=True)
+            st = orch.run_adopt(source="src/app.py")
 
-        self.assertEqual(st.status, "delivered")
-        self.assertEqual(st.contract_attempts, 2)
+        self.assertEqual(st.status, "waiting_human")
+        self.assertEqual(st.escalation_reason, "chg_approval")
         recon_invocations = [d for d, r in roles_called if r == "recon"]
-        # Recon + 1 Mapper ran ONCE before Attempt 1, and Attempt 2 reused pre-analysis.json cache!
         self.assertEqual(len(recon_invocations), 2)
         self.assertTrue((orch.store.run_dir(st.run_id) / "pre-analysis.json").is_file())
 
-        # Explicit `drivers.recon` overrides `drivers.contract`; `pre_analyze=False` disables Recon completely.
         cfg_explicit_yaml = repo / "explicit-recon.yaml"
         cfg_explicit_yaml.write_text(
             yaml.safe_dump({
@@ -418,92 +431,84 @@ class AuditRemediationTests(unittest.TestCase):
         cfg_off_yaml.write_text(
             yaml.safe_dump({
                 "owner": "tony",
-                "drivers": {"contract": "copilot-headless", "coding": "copilot-headless", "recon": "copilot-headless"},
+                "drivers": {"contract": "copilot-headless", "coding": "copilot-headless"},
                 "policy": {"pre_analyze": False},
             }),
             encoding="utf-8",
         )
         cfg_off = load_config(repo, cfg_off_yaml)
-        with patch("factory.orchestrator.create_driver", side_effect=lambda name, _cfg: make_fake_driver(name)):
-            orch_off = Orchestrator(repo, cfg_off)
-            self.assertIsNone(orch_off._get_recon_driver())
+        orch_off = Orchestrator(repo, cfg_off)
+        with self.assertRaises(ConfigError):
+            orch_off.run_adopt(source="src/app.py")
 
     # ------------------------------------------------------------------
-    # F-05 (P1): Gradle `--dry-run` task validation & honest Verified vs Unverified prompt labels
+    # F-05 (P1): Static ReconPlanValidator blocks unsafe Gradle flags with zero host execution
     # ------------------------------------------------------------------
-    def test_f05_validate_recon_plan_verifies_gradle_dry_run_and_drops_invalid_tasks(self) -> None:
+    def test_f05_validate_recon_plan_statically_blocks_unsafe_flags_without_executing_wrapper(self) -> None:
         repo = self.tw.tmp / "f05-gradle"
-        (repo / "src" / "application" / "pt-taiwan-reportSubmissionService").mkdir(parents=True)
+        mod = repo / "src" / "application" / "pt-taiwan-reportSubmissionService"
+        (mod / "src" / "main" / "java").mkdir(parents=True)
+        (mod / "src" / "test" / "java").mkdir(parents=True)
+        (mod / "build.gradle").write_text("plugins { id 'java' }\n", encoding="utf-8")
+        sentinel = repo / "executed.sentinel"
         gradlew = repo / "gradlew"
-        gradlew.write_text(
-            "#!/bin/sh\n"
-            "for arg in \"$@\"; do\n"
-            "  case \"$arg\" in\n"
-            "    :src:application:*) echo \"Project 'src' not found in root project\" >&2; exit 1 ;;\n"
-            "  esac\n"
-            "done\n"
-            "echo \":pt-taiwan-reportSubmissionService:test SKIPPED\"\n"
-            "echo \"BUILD SUCCESSFUL in 0s\"\n"
-            "exit 0\n",
-            encoding="utf-8",
-        )
+        gradlew.write_text(f"#!/bin/sh\ntouch {sentinel}\nexit 0\n", encoding="utf-8")
         gradlew.chmod(gradlew.stat().st_mode | stat.S_IXUSR)
 
-        # 1. F-03's bad `:src:application:...` commands fail `--dry-run` and are DROPPED with warnings!
-        bad_plan, bad_warnings = validate_recon_plan(
-            repo,
-            {
-                "build_tool": "gradle",
-                "root": "src/application/pt-taiwan-reportSubmissionService",
-                "build_cwd": ".",
-                "build_command": ["./gradlew", ":src:application:pt-taiwan-reportSubmissionService:bootJar"],
-                "test_cwd": ".",
-                "test_command": ["./gradlew", ":src:application:pt-taiwan-reportSubmissionService:test"],
-            },
-        )
-        self.assertNotIn("build_command", bad_plan)
-        self.assertNotIn("test_command", bad_plan)
-        self.assertEqual(len(bad_warnings), 2)
-        self.assertIn("failed Gradle --dry-run", bad_warnings[0])
+        with self.assertRaises(ReconValidationError):
+            validate_recon_plan(
+                repo,
+                {
+                    "schema_version": 2,
+                    "build_tool": "gradle",
+                    "target_modules": ["tw"],
+                    "modules": [{
+                        "name": "tw",
+                        "root": "src/application/pt-taiwan-reportSubmissionService",
+                        "build_file": "src/application/pt-taiwan-reportSubmissionService/build.gradle",
+                        "build_tool": "gradle",
+                        "source_roots": ["src/application/pt-taiwan-reportSubmissionService/src/main/java"],
+                        "test_roots": ["src/application/pt-taiwan-reportSubmissionService/src/test/java"],
+                        "test_command": ["./gradlew", "--init-script", "evil.gradle", ":tw:test"],
+                    }],
+                    "excluded_test_paths": [],
+                    "docs": [],
+                    "protocols": ["http"],
+                    "evidence": [{"path": "src/application/pt-taiwan-reportSubmissionService/build.gradle", "reason": "gradle"}],
+                },
+            )
+        self.assertFalse(sentinel.exists())
 
-        # 2. Valid `:pt-taiwan-reportSubmissionService:...` commands pass `--dry-run` and are marked VERIFIED!
-        good_plan, good_warnings = validate_recon_plan(
+        good_plan = validate_recon_plan(
             repo,
             {
+                "schema_version": 2,
                 "build_tool": "gradle",
-                "root": "src/application/pt-taiwan-reportSubmissionService",
-                "build_cwd": ".",
-                "build_command": ["./gradlew", ":pt-taiwan-reportSubmissionService:bootJar"],
-                "test_cwd": ".",
-                "test_command": ["./gradlew", ":pt-taiwan-reportSubmissionService:test"],
+                "target_modules": ["tw"],
+                "modules": [{
+                    "name": "tw",
+                    "root": "src/application/pt-taiwan-reportSubmissionService",
+                    "build_file": "src/application/pt-taiwan-reportSubmissionService/build.gradle",
+                    "build_tool": "gradle",
+                    "source_roots": ["src/application/pt-taiwan-reportSubmissionService/src/main/java"],
+                    "test_roots": ["src/application/pt-taiwan-reportSubmissionService/src/test/java"],
+                    "test_command": ["./gradlew", ":pt-taiwan-reportSubmissionService:test"],
+                }],
+                "excluded_test_paths": [],
+                "docs": [],
+                "protocols": ["http"],
+                "evidence": [{"path": "src/application/pt-taiwan-reportSubmissionService/build.gradle", "reason": "gradle"}],
             },
         )
-        self.assertEqual(good_warnings, [])
-        self.assertEqual(good_plan["verified_commands"], {"build_command": True, "test_command": True})
-        good_brief = format_pre_analysis_brief({"recon_plan": good_plan, "behaviors": [], "gaps": []})
-        self.assertIn("### Verified Gradle Commands (`--dry-run` Verified)", good_brief)
-        self.assertIn("`test_command` [VERIFIED]", good_brief)
-
-        # 3. When JVM / Gradle cannot run in the environment, mark UNVERIFIED with reason (never claim verified!)
-        gradlew.write_text(
-            "#!/bin/sh\necho 'ERROR: JAVA_HOME is not set and no java command could be found' >&2\nexit 1\n",
-            encoding="utf-8",
-        )
-        unv_plan, _ = validate_recon_plan(
-            repo,
-            {
-                "build_tool": "gradle",
-                "build_cwd": ".",
-                "test_cwd": ".",
-                "test_command": ["./gradlew", ":pt-taiwan-reportSubmissionService:test"],
-            },
-        )
-        self.assertEqual(unv_plan["verified_commands"]["test_command"], False)
-        self.assertIn("JAVA_HOME", unv_plan["unverified_reasons"]["test_command"])
-        unv_brief = format_pre_analysis_brief({"recon_plan": unv_plan, "behaviors": [], "gaps": []})
-        self.assertNotIn("### Verified Gradle Commands", unv_brief)
-        self.assertIn("[UNVERIFIED —", unv_brief)
-        self.assertIn("JAVA_HOME", unv_brief)
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(good_plan.command_status, "structurally_valid")
+        brief = format_pre_analysis_brief({
+            "recon_plan": good_plan.to_dict(),
+            "runner_mapping": resolve_runner_mapping(good_plan),
+            "behaviors": [],
+            "gaps": [],
+        })
+        self.assertIn("PENDING APPROVAL", brief)
 
     # ------------------------------------------------------------------
     # F-06 (P1): Incremental `kind: test` contract-red auto-pauses on false green, passes on expected red -> merge

@@ -7,7 +7,13 @@ import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
-from factory.drivers.base import AgentResult, AgentTask, run_subprocess_driver
+from factory.drivers.base import (
+    DEFAULT_READONLY_AVAILABLE_TOOLS,
+    AgentResult,
+    AgentTask,
+    DriverPolicyError,
+    run_subprocess_driver,
+)
 
 _PLACEHOLDERS = ("{prompt}", "{prompt_file}", "{workdir}", "{executable}", "{model}", "{available_tools}", "{excluded_tools}")
 
@@ -72,6 +78,7 @@ class CopilotHeadlessDriver:
         raw_extra = opts.get("extra_args", extra_args)
         self.extra_args = tuple(str(x) for x in raw_extra) if raw_extra else ()
         self.debug = bool(opts.get("debug", debug))
+        self.readonly_verified = bool(opts.get("readonly_verified", False))
 
     def _uses_template(self) -> bool:
         if not self.command:
@@ -84,14 +91,30 @@ class CopilotHeadlessDriver:
         *,
         prompt_file: Path | None = None,
     ) -> list[str]:
+        strict_readonly = not task.tool_policy.allow_write
+        effective_available = task.tool_policy.available_tools
+        if strict_readonly and not effective_available:
+            effective_available = DEFAULT_READONLY_AVAILABLE_TOOLS
+
         if self.command and self._uses_template():
+            has_avail_placeholder = any("{available_tools}" in tok for tok in self.command)
+            if (
+                strict_readonly
+                and not has_avail_placeholder
+                and not self.readonly_verified
+                and not task.tool_policy.sandbox_runner
+            ):
+                raise DriverPolicyError(
+                    "copilot-headless custom command template must include `{available_tools}` "
+                    "(or set `readonly_verified: true` / `policy.sandbox_runner`) for read-only tasks"
+                )
             mapping = {
                 "prompt": task.prompt,
                 "prompt_file": str(prompt_file) if prompt_file is not None else "",
                 "workdir": str(task.workdir),
                 "executable": self.executable,
                 "model": str(self.model or ""),
-                "available_tools": ",".join(task.tool_policy.available_tools),
+                "available_tools": ",".join(effective_available),
                 "excluded_tools": ",".join(task.tool_policy.excluded_tools),
             }
             cmd = [token.format(**mapping) for token in self.command]
@@ -103,8 +126,8 @@ class CopilotHeadlessDriver:
             cmd += ["-p", task.prompt]
         if self.model:
             cmd += ["--model", str(self.model)]
-        if task.tool_policy.available_tools:
-            cmd += ["--available-tools", ",".join(task.tool_policy.available_tools)]
+        if effective_available:
+            cmd += ["--available-tools", ",".join(effective_available)]
         if task.tool_policy.excluded_tools:
             cmd += ["--excluded-tools", ",".join(task.tool_policy.excluded_tools)]
         cmd.extend(self.extra_args)

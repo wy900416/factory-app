@@ -21,7 +21,7 @@ from bpack.contracts import (
     resolve_feature,
 )
 from bpack.corpus import CorpusError
-from bpack.frozen import SuiteError, load_frozen_manifest_v2, load_suite, run_suite
+from bpack.frozen import SuiteError, load_frozen_manifest_v2, load_suite, resolve_frozen_manifest_v2, run_suite
 from bpack.protect import build_change_partition_report, report as protection_report
 from bpack.runner import RunnerError, ensure_contract_built
 from bpack.test_adapter import (
@@ -548,12 +548,10 @@ def _run_gate_on_root(
             ta_rep = run_test_adapter(contract, exec_root, retry_count=retry_count)
             suite_rep = ta_rep.to_suite_report()
             manifest_v2: dict | None = None
-            mf_path = exec_root / "tests" / "frozen" / "manifest.json"
-            if mf_path.is_file():
-                try:
-                    manifest_v2 = load_frozen_manifest_v2(mf_path)
-                except SuiteError:
-                    manifest_v2 = None
+            try:
+                manifest_v2 = resolve_frozen_manifest_v2(exec_root, feature_id)
+            except SuiteError:
+                manifest_v2 = None
 
             if mode == "merge":
                 merge_ok, merge_errs, mf_note = _evaluate_suite_report_merge(

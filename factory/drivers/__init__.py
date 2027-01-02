@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from factory.config import FactoryConfig
-from factory.drivers.base import AgentDriver, AgentResult, AgentTask, ToolPolicy
+from factory.drivers.base import AgentDriver, AgentResult, AgentTask, DriverPolicyError, ToolPolicy
 from factory.drivers.copilot_headless import CopilotHeadlessDriver
 from factory.drivers.grok_headless import GrokHeadlessDriver
 from factory.drivers.mock import CallbackDriver, ScriptDriver
@@ -16,6 +16,7 @@ __all__ = [
     "AgentTask",
     "CallbackDriver",
     "CopilotHeadlessDriver",
+    "DriverPolicyError",
     "GrokHeadlessDriver",
     "ScriptDriver",
     "ToolPolicy",

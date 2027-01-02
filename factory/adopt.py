@@ -1,54 +1,70 @@
-"""Stateless sharded ADOPT & Pre-Analysis Small-Agent pipeline.
+"""Agent-proposed, deterministically-verified ADOPT structure & test-mapping pipeline.
 
-Architecture ("Python 5ms Head -> Read-Only Small Agents -> Python 5ms Grounding"):
-1. Head (deterministic Python): fast scan of build/CI scripts, doc headings, and
-   exact test class/method whitelist (no fragile AST/route guessing).
-2. Small Agent 1 (Repo Recon Agent, 1 call/repo, read-only): reads build scripts &
-   `.github/workflows` snippets to emit structured `ReconPlan` (`build_command`,
-   `test_command`, `source_artifact`, `modules`, `protocols`).
-3. Small Agent 2 (Module Test-Mapper Agents, parallel per module, read-only): maps
-   module behaviors strictly to selectors from the closed test whitelist (or `GAP`).
-4. Tail (deterministic Python): grounds every path/wrapper/test selector against real
-   files on disk, assigns stable `BEH-*` IDs, caches `pre-analysis.json` in
-   `$FACTORY_STATE_DIR` so retries never re-run pre-analysis, and renders a verified
-   brief for the final Contract Agent.
+Flow:
+1. `RepoIndex` (pure file enumeration from `bpack.discovery`, zero semantic guessing).
+2. Read-only Recon Agent (runs inside `0444`/`0555` `.git`-free snapshot workspace) -> `ReconPlan` v2.
+3. `validate_recon_plan` (pure static validation: schema, path safety, CLI flags allowlist,
+   `test_roots ⊕ excluded_test_paths` orphan-test conservation; zero subprocess execution).
+4. Parallel read-only Mapper Agents (file/class-level grounding only, zero method regexes).
+5. `resolve_runner_mapping` + `materialize_adopt_contract_draft` + `verify_locked_adopt_fields`.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
 import re
-import subprocess
+import tempfile
 from typing import Any, Callable, Sequence
 
-from factory.drivers.base import AgentDriver, AgentTask, ToolPolicy, read_result_output
+import yaml
 
-_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
-_JAVA_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.M)
-_JAVA_CLASS_RE = re.compile(r"^(\s*)(?:public\s+|final\s+|abstract\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.M)
-_JAVA_METHOD_RE = re.compile(r"^(\s*)(?:public\s+|protected\s+)?(?:static\s+)?void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-_JAVA_TEST_BLOCK_RE = re.compile(
-    r"@(?:Test|ParameterizedTest|RepeatedTest)\b[\s\S]{0,240}?\bvoid\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
-)
-_TAG_LINE_RE = re.compile(r'^\s*@Tag\s*\(\s*"[^"]+"\s*\)\s*$')
-_TAG_IMPORT = "import org.junit.jupiter.api.Tag;"
+from bpack.discovery import RepoIndex, build_repo_index
+from factory.drivers.base import AgentDriver, AgentTask, ToolPolicy, read_result_output
+from factory.workspace import WorkspaceManager
+
+RECON_SCHEMA_VERSION = 2
+RECON_PROMPT_VERSION = "v2.1"
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.I)
-_SKIP_DIRS = frozenset({".git", ".gradle", "build", "target", "node_modules", ".factory", "frozen", "__pycache__"})
-_BUILD_FILENAMES = (
-    "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
-    "gradle.properties", "pom.xml", "package.json", "Makefile",
-)
-_MODULE_MARKERS = ("build.gradle", "build.gradle.kts", "pom.xml", "package.json", "pyproject.toml")
-_SETTINGS_PROJECT_DIR_RE = re.compile(
-    r"""project\s*\(\s*['"](:?[^'"$]+)['"]\s*\)\s*\.\s*projectDir\s*=\s*"""
-    r"""(?:new\s+File\s*\(\s*(?:(?:settingsDir|rootDir|rootProject\.projectDir)\s*,\s*)?|file\s*\(\s*)"""
-    r"""['"](?:\$(?:rootDir|settingsDir)/|\$\{(?:rootDir|settingsDir)\}/|\./)?([^'"$]+)['"]"""
-)
-_GRADLE_EXECUTABLES = frozenset({"gradlew", "gradle", "gradlew.bat", "gradle.bat"})
+_JAVA_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.M)
+_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_SHELL_META_RE = re.compile(r"[`$;|&\r\n]")
+_SHELL_WRAPPERS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "cmd", "cmd.exe",
+    "powershell", "pwsh", "env", "eval", "exec", "sudo", "xargs", "nohup", "timeout",
+})
+_ALLOWED_BUILD_TOOLS = frozenset({"gradle", "maven", "node", "python", "cargo", "go"})
+_ALLOWED_WRAPPERS = frozenset({"gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"})
+_ALLOWED_BARE_EXES = frozenset({"gradle", "mvn", "npm", "pnpm", "yarn", "pytest", "python", "python3", "uv", "cargo", "go"})
+_GRADLE_EXES = frozenset({"gradlew", "gradlew.bat", "gradle"})
+_MAVEN_EXES = frozenset({"mvnw", "mvnw.cmd", "mvn"})
+_SAFE_GRADLE_FLAGS = frozenset({
+    "--no-daemon", "--no-build-cache", "--console=plain", "--info",
+    "--stacktrace", "--rerun", "--continue", "-q", "--quiet", "-i",
+})
+_SAFE_MAVEN_FLAGS = frozenset({
+    "-B", "--batch-mode", "-ntp", "--no-transfer-progress",
+    "-am", "--also-make", "-q", "--quiet", "-X", "-e", "--errors", "-fn", "-fae",
+})
+_INLINE_CODE_FLAGS = frozenset({"-c", "-e", "--eval", "--import", "--require", "-r"})
+_TASK_SELECTOR_RE = re.compile(r"^:?[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)*$")
+_MAVEN_GOAL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_MAVEN_PL_RE = re.compile(r"^[A-Za-z0-9_./,:-]+$")
+
+
+class ReconValidationError(ValueError):
+    """Raised when `ReconPlan` fails static schema, path, command-flag, or orphan-test checks."""
+
+
+class MultiModuleScopeError(ReconValidationError):
+    """Raised when multiple heterogeneous or trace-bearing target modules cannot map to one runner.yaml."""
+
+
+class ContractLockViolation(ValueError):
+    """Raised when a constrained downstream agent modifies locked runner.yaml or test-mapping fields."""
 
 
 @dataclass(frozen=True)
@@ -57,30 +73,6 @@ class AdoptModule:
     root: str
     test_files: tuple[str, ...] = ()
     doc_headings: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "root": self.root,
-            "test_files": list(self.test_files),
-            "doc_headings": list(self.doc_headings),
-        }
-
-
-@dataclass(frozen=True)
-class AdoptInventory:
-    repo_root: str
-    modules: tuple[AdoptModule, ...]
-    doc_headings: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    test_files: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "repo_root": self.repo_root,
-            "modules": [m.to_dict() for m in self.modules],
-            "doc_headings": {k: list(v) for k, v in self.doc_headings.items()},
-            "test_files": list(self.test_files),
-        }
 
 
 @dataclass(frozen=True)
@@ -97,761 +89,558 @@ class BehaviorCandidate:
             return tuple(sorted(self.tests))
         return (f"gap:{self.module.lower()}:{self.title.strip().lower()}",)
 
+
+@dataclass(frozen=True)
+class ReconModule:
+    name: str
+    root: str
+    build_file: str
+    build_tool: str
+    source_roots: tuple[str, ...]
+    test_roots: tuple[str, ...]
+    build_command: tuple[str, ...] = ()
+    build_cwd: str = "."
+    test_command: tuple[str, ...] = ()
+    test_cwd: str = "."
+    source_artifact: str | None = None
+    interpreter: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.name, "root": self.root, "build_file": self.build_file,
+            "build_tool": self.build_tool, "source_roots": list(self.source_roots),
+            "test_roots": list(self.test_roots), "build_command": list(self.build_command),
+            "build_cwd": self.build_cwd, "test_command": list(self.test_command),
+            "test_cwd": self.test_cwd,
+        }
+        if self.source_artifact:
+            out["source_artifact"] = self.source_artifact
+        if self.interpreter:
+            out["interpreter"] = list(self.interpreter)
+        return out
+
+
+@dataclass(frozen=True)
+class ExcludedTestPath:
+    path: str
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"path": self.path, "reason": self.reason}
+
+
+@dataclass(frozen=True)
+class ReconEvidence:
+    path: str
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"path": self.path, "reason": self.reason}
+
+
+@dataclass(frozen=True)
+class ReconPlan:
+    schema_version: int
+    build_tool: str
+    target_modules: tuple[str, ...]
+    modules: tuple[ReconModule, ...]
+    excluded_test_paths: tuple[ExcludedTestPath, ...]
+    docs: tuple[str, ...]
+    protocols: tuple[str, ...]
+    evidence: tuple[ReconEvidence, ...]
+    command_status: str = "structurally_valid"
+    out_of_target_scope_tests: int = 0
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "module": self.module,
-            "title": self.title,
-            "requirements": list(self.requirements),
-            "tests": list(self.tests),
-            "tag": self.tag,
-            "is_gap": self.is_gap,
+            "schema_version": self.schema_version,
+            "build_tool": self.build_tool,
+            "target_modules": list(self.target_modules),
+            "modules": [m.to_dict() for m in self.modules],
+            "excluded_test_paths": [e.to_dict() for e in self.excluded_test_paths],
+            "docs": list(self.docs),
+            "protocols": list(self.protocols),
+            "evidence": [e.to_dict() for e in self.evidence],
+            "command_status": self.command_status,
+            "out_of_target_scope_tests": self.out_of_target_scope_tests,
         }
 
 
 def extract_json_payload(text: str) -> Any:
-    """Extract JSON array/object from fenced markdown or raw LLM stdout."""
     stripped = (text or "").strip()
     if not stripped:
         raise ValueError("empty agent output")
-    for match in _FENCED_JSON_RE.finditer(stripped):
-        candidate = match.group(1).strip()
-        if candidate:
-            return json.loads(candidate)
-    # Fallback: locate outermost JSON object or array
-    starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
-    if starts:
-        first = min(starts)
-        end_ch = "}" if stripped[first] == "{" else "]"
-        last = stripped.rfind(end_ch)
-        if last >= first:
-            return json.loads(stripped[first : last + 1])
-    return json.loads(stripped)
-
-
-def _is_safe_existing_dir(repo: Path, rel: str) -> str | None:
-    cleaned = str(rel or ".").strip().replace("\\", "/")
-    if cleaned in ("", "."):
-        return "."
-    if cleaned.startswith("/") or ".." in PurePosixPath(cleaned).parts:
-        return None
-    norm = PurePosixPath(cleaned).as_posix().rstrip("/")
-    return norm if (repo / norm).is_dir() else None
-
-
-def _infer_source_module_rel(repo: Path, source: str | None) -> str:
-    """Resolve `source` (whether module root, `.../src/main/java`, or a file) to module root relative to `repo`."""
-    if not source or str(source).strip() in ("", "."):
-        return "."
-    repo_res = repo.resolve()
-    raw_p = Path(str(source).strip())
-    target = raw_p.resolve() if raw_p.is_absolute() else (repo_res / raw_p).resolve()
-    try:
-        target.relative_to(repo_res)
-    except ValueError:
-        return "."
-
-    cur = target if (target.exists() and target.is_dir()) else target.parent
-    while not cur.exists() and cur != repo_res and cur.parent != cur:
-        cur = cur.parent
-    if cur == repo_res:
-        return "."
-
-    src_parent: Path | None = None
-    d = cur
-    while True:
-        if d != repo_res and d.name in ("src", "target", "build", "dist", "out") and d.parent != d:
-            if src_parent is None:
-                src_parent = d.parent
-        else:
-            if any((d / m).is_file() for m in _MODULE_MARKERS):
-                if d == repo_res and src_parent is not None and src_parent != repo_res:
-                    return src_parent.relative_to(repo_res).as_posix()
-                return "." if d == repo_res else d.relative_to(repo_res).as_posix()
-            if d != repo_res and ((d / "src" / "main").is_dir() or (d / "src" / "test").is_dir()):
-                return d.relative_to(repo_res).as_posix()
-        if d == repo_res or d.parent == d:
-            break
-        d = d.parent
-
-    if src_parent is not None and src_parent != repo_res:
-        return src_parent.relative_to(repo_res).as_posix()
-    if target.exists() and target.is_dir():
-        rel = target.relative_to(repo_res).as_posix()
-        return rel or "."
-    return "."
-
-
-def _discover_modules(repo: Path) -> list[tuple[str, str]]:
-    modules: list[tuple[str, str]] = []
-    proj_to_dir: dict[str, str] = {}
-    included_projs: list[str] = []
-    for sf_name in ("settings.gradle", "settings.gradle.kts"):
-        sf = repo / sf_name
-        if not sf.is_file():
-            continue
-        text = sf.read_text(encoding="utf-8", errors="replace")
-        for pm in _SETTINGS_PROJECT_DIR_RE.finditer(text):
-            proj_key = pm.group(1).strip().lstrip(":")
-            rel_dir = _is_safe_existing_dir(repo, pm.group(2))
-            if proj_key and rel_dir and rel_dir != ".":
-                proj_to_dir[proj_key] = rel_dir
-        for match in re.finditer(r"include\s*\(?([^\n\)]+)\)?", text):
-            for tok in re.findall(r"""['"]([^'"]+)['"]""", match.group(1)):
-                clean_tok = tok.strip().lstrip(":")
-                if clean_tok:
-                    included_projs.append(clean_tok)
-    for proj_key, rel_dir in proj_to_dir.items():
-        modules.append((proj_key.replace(":", "-"), rel_dir))
-    for clean_tok in included_projs:
-        if clean_tok in proj_to_dir:
-            continue
-        sub = clean_tok.replace(":", "/")
-        if sub and (repo / sub).is_dir():
-            modules.append((sub.replace("/", "-"), sub))
-    if not modules:
-        for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
-            dp = Path(dirpath)
-            rel_dp = "." if dp == repo else dp.relative_to(repo).as_posix()
-            depth = 0 if rel_dp == "." else len(rel_dp.split("/"))
-            dirnames[:] = sorted(
-                d for d in dirnames
-                if d not in _SKIP_DIRS and not d.startswith(".") and d not in ("src", "specs", "changes", "corpus", "ledger", "tests")
-                or (d == "src" and depth == 0)
-            )
-            if rel_dp != "." and not rel_dp.endswith("/src") and rel_dp != "src":
-                if any(f in filenames for f in ("build.gradle", "build.gradle.kts", "pom.xml", "package.json")):
-                    modules.append((dp.name, rel_dp))
-                    dirnames[:] = []
-                    continue
-            if depth >= 3:
-                dirnames[:] = []
-    if not modules:
-        modules.append((repo.name or "root", "."))
-    seen: set[str] = set()
-    return [(n, r) for n, r in modules if not (r in seen or seen.add(r))]  # type: ignore[func-returns-value]
-
-
-def _index_doc_headings(base: Path, *, max_per_file: int = 25) -> dict[str, tuple[str, ...]]:
-    headings: dict[str, tuple[str, ...]] = {}
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and d != "tests")
-        for fname in sorted(filenames):
-            if not fname.lower().endswith(".md"):
-                continue
-            fpath = Path(dirpath) / fname
-            try:
-                lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            found = [f"{m.group(1)} {m.group(2).strip()}" for ln in lines if (m := _MARKDOWN_HEADING_RE.match(ln))][:max_per_file]
-            if found:
-                headings[fpath.relative_to(base).as_posix()] = tuple(found)
-    return headings
-
-
-def _scan_test_whitelist(base: Path) -> tuple[list[str], dict[str, dict[str, Any]]]:
-    """5ms deterministic test file + class + method whitelist & compact SUT hints."""
-    files: list[str] = []
-    meta: dict[str, dict[str, Any]] = {}
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
-        for fname in sorted(filenames):
-            fpath = Path(dirpath) / fname
-            rel = fpath.relative_to(base).as_posix()
-            parts = rel.split("/")
-            if "test" not in parts and "tests" not in parts:
-                continue
-            is_test = fname.endswith(("Test.java", "Tests.java", "IT.java", ".test.ts", ".spec.ts", ".test.js", ".spec.js")) or (
-                fname.startswith("test_") and fname.endswith(".py")
-            )
-            if not is_test:
-                continue
-            files.append(rel)
-            try:
-                raw = fpath.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                raw = ""
-            if fname.endswith(".java"):
-                pkg_m = _JAVA_PKG_RE.search(raw)
-                cls_m = _JAVA_CLASS_RE.search(raw)
-                cls_simple = cls_m.group(2) if cls_m else Path(fname).stem
-                fqcn = f"{pkg_m.group(1)}.{cls_simple}" if pkg_m else cls_simple
-                methods = list(dict.fromkeys(m.group(1) for m in _JAVA_TEST_BLOCK_RE.finditer(raw)))
-                # Extract compact SUT clues (@Autowired, @InjectMocks, @WebMvcTest, @DisplayName)
-                clues = re.findall(
-                    r"@(?:WebMvcTest|SpringBootTest|InjectMocks|Autowired|MockBean|DisplayName)\b[^\n;]{0,80}",
-                    raw,
-                )[:6]
-                smoke_only = methods == ["contextLoads"]
-                meta[rel] = {
-                    "class": fqcn,
-                    "simple_class": cls_simple,
-                    "methods": methods,
-                    "clues": [c.strip() for c in clues],
-                    "smoke_only": smoke_only,
-                }
-            elif fname.endswith(".py"):
-                methods = re.findall(r"^\s*def\s+(test_[A-Za-z0-9_]+)\s*\(", raw, flags=re.M)
-                meta[rel] = {"class": rel, "simple_class": Path(fname).stem, "methods": methods, "clues": [], "smoke_only": False}
-            else:
-                meta[rel] = {"class": rel, "simple_class": Path(fname).stem, "methods": [], "clues": [], "smoke_only": False}
-    files.sort()
-    return files, meta
-
-
-def build_adopt_inventory(repo_root: str | Path) -> AdoptInventory:
-    repo = Path(repo_root).resolve()
-    all_tests, _ = _scan_test_whitelist(repo)
-    all_headings = _index_doc_headings(repo)
-    modules: list[AdoptModule] = []
-    for mod_name, mod_rel in _discover_modules(repo):
-        if mod_rel == ".":
-            mod_tests = tuple(all_tests)
-            mod_heads = tuple(h for hs in all_headings.values() for h in hs)
-        else:
-            prefix = mod_rel.rstrip("/") + "/"
-            mod_tests = tuple(t for t in all_tests if t.startswith(prefix))
-            mod_heads = tuple(h for p, hs in all_headings.items() if p.startswith(prefix) for h in hs)
-        modules.append(AdoptModule(mod_name, mod_rel, mod_tests, mod_heads[:40]))
-    return AdoptInventory(str(repo), tuple(modules), all_headings, tuple(all_tests))
-
-
-def _java_fqcn_from_path(rel_path: str) -> str:
-    p = rel_path.replace("\\", "/")
-    if "src/test/java/" in p:
-        p = p.split("src/test/java/", 1)[1]
-    return p.removesuffix(".java").replace("/", ".")
-
-
-def build_module_extraction_prompt(
-    module: AdoptModule,
-    *,
-    test_meta: dict[str, dict[str, Any]] | None = None,
-    main_files: Sequence[str] = (),
-    max_chars: int = 8000,
-) -> str:
-    lines = [
-        f"# Module Test-Mapper Sub-Agent (`{module.name}`, root=`{module.root}`)",
-        "",
-        "Analyze ONLY this module. Output ONLY a JSON array (no prose):",
-        '`[{"title": "...", "requirements": ["FR-001"], "tests": ["com.acme.FooTest#method"]}]`',
-        "Rules:",
-        "1. Select `tests` ONLY from the closed whitelist below (`Class` or `Class#method`). Never invent names.",
-        "2. Do NOT map `[smoke-only]` tests (e.g. empty `contextLoads`) to business behaviors.",
-        "3. If a documented/implemented behavior has no real test in the whitelist, output `\"tests\": []` (GAP).",
-    ]
-    if main_files:
-        lines.extend(["", "## Main source classes in this module"])
-        for mf in list(main_files)[:40]:
-            lines.append(f"- `{mf}`")
-    lines.extend(["", "## Closed Test Whitelist"])
-    for tf in module.test_files:
-        info = (test_meta or {}).get(tf)
-        if info:
-            cls_name = info["class"]
-            smoke = " [smoke-only]" if info.get("smoke_only") else ""
-            methods = ", ".join(info.get("methods") or []) or "(class-level)"
-            clues = f" | clues: {'; '.join(info['clues'])}" if info.get("clues") else ""
-            lines.append(f"- `{cls_name}` (`{tf}`){smoke}: methods=[{methods}]{clues}")
-        else:
-            lines.append(f"- `{_java_fqcn_from_path(tf) if tf.endswith('.java') else tf}` (`{tf}`)")
-    if module.doc_headings:
-        lines.extend(["", "## Doc headings"])
-        for h in module.doc_headings[:25]:
-            lines.append(f"- {h}")
-    return ("\n".join(lines) + "\n")[:max_chars]
-
-
-def extract_module_behaviors(
-    module: AdoptModule,
-    *,
-    extractor: Callable[[str], str] | None = None,
-    test_meta: dict[str, dict[str, Any]] | None = None,
-    main_files: Sequence[str] = (),
-    max_chars: int = 8000,
-) -> list[BehaviorCandidate]:
-    if extractor is None:
-        return [
-            BehaviorCandidate(
-                module=module.name,
-                title=f"{Path(tf).stem} behaviors",
-                tests=(_java_fqcn_from_path(tf) if tf.endswith(".java") else tf,),
-            )
-            for tf in module.test_files
-        ]
-    prompt = build_module_extraction_prompt(module, test_meta=test_meta, main_files=main_files, max_chars=max_chars)
-    parsed = extract_json_payload(extractor(prompt))
-    if not isinstance(parsed, list):
-        raise ValueError(f"module {module.name}: extractor must return a JSON list")
-    out: list[BehaviorCandidate] = []
-    for item in parsed:
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title") or "").strip()
-        if not title:
-            continue
-        reqs = tuple(str(r).strip() for r in (item.get("requirements") or []) if str(r).strip())
-        tests = tuple(str(t).strip() for t in (item.get("tests") or []) if str(t).strip())
-        out.append(BehaviorCandidate(module.name, title, reqs, tests, is_gap=(len(tests) == 0)))
-    return out
-
-
-def ground_candidates_against_whitelist(
-    candidates: Sequence[BehaviorCandidate],
-    test_meta: dict[str, dict[str, Any]],
-) -> tuple[list[BehaviorCandidate], list[str]]:
-    """Mechanically strip hallucinated or `[smoke-only]` test selectors against the scanned whitelist."""
-    allowed_classes: set[str] = set()
-    allowed_methods: set[str] = set()
-    smoke_selectors: set[str] = set()
-    for rel, info in test_meta.items():
-        fqcn = str(info.get("class") or "")
-        simple = str(info.get("simple_class") or "")
-        for cname in (fqcn, simple, rel):
-            if not cname:
-                continue
-            if info.get("smoke_only"):
-                smoke_selectors.add(cname)
-            else:
-                allowed_classes.add(cname)
-            for m in info.get("methods") or ():
-                sep = "::" if cname.endswith(".py") else "#"
-                sel = f"{cname}{sep}{m}"
-                if info.get("smoke_only") or m == "contextLoads":
-                    smoke_selectors.add(sel)
-                else:
-                    allowed_methods.add(sel)
-
-    grounded: list[BehaviorCandidate] = []
-    warnings: list[str] = []
-    for cand in candidates:
-        if cand.is_gap or not cand.tests:
-            grounded.append(cand)
-            continue
-        valid_tests: list[str] = []
-        for sel in cand.tests:
-            if sel in smoke_selectors:
-                warnings.append(f"{cand.module}: rejected smoke-only selector {sel!r} on {cand.title!r}")
-            elif sel in allowed_classes or sel in allowed_methods:
-                valid_tests.append(sel)
-            else:
-                warnings.append(f"{cand.module}: rejected ungrounded/hallucinated selector {sel!r} on {cand.title!r}")
-        if valid_tests:
-            grounded.append(BehaviorCandidate(cand.module, cand.title, cand.requirements, tuple(valid_tests), cand.tag, False))
-        else:
-            grounded.append(BehaviorCandidate(cand.module, cand.title, cand.requirements, (), None, True))
-    return grounded, warnings
-
-
-def _collect_build_and_ci_snippets(repo: Path, source: str | None, *, max_total_chars: int = 7000) -> str:
-    """Collect bounded build scripts, wrappers, and `.github/workflows` CI commands in <5ms."""
-    wrappers = [w for w in ("gradlew", "gradlew.bat", "mvnw", "mvnw.cmd") if (repo / w).is_file()]
-    candidate_files: list[Path] = []
-    for name in _BUILD_FILENAMES:
-        if (repo / name).is_file():
-            candidate_files.append(repo / name)
-    if source:
-        mod_rel = _infer_source_module_rel(repo, source)
-        cur = (repo / mod_rel).resolve() if mod_rel != "." else repo
-        while cur != repo and cur.parent != cur:
-            for name in _BUILD_FILENAMES:
-                if (cur / name).is_file() and (cur / name) not in candidate_files:
-                    candidate_files.append(cur / name)
-            cur = cur.parent
-    wf_dir = repo / ".github" / "workflows"
-    if wf_dir.is_dir():
-        candidate_files.extend(sorted(wf_dir.glob("*.y*ml"))[:4])
-
-    chunks = [f"Detected root wrappers: {wrappers or '(none)'}"]
-    budget = max_total_chars
-    for fpath in candidate_files:
-        if budget <= 200:
-            break
+    for candidate in ([m.group(1).strip() for m in _FENCED_JSON_RE.finditer(stripped)] + [stripped]):
         try:
-            rel = fpath.relative_to(repo).as_posix()
-            snippet = fpath.read_text(encoding="utf-8", errors="replace")[: min(1600, budget)]
-        except (OSError, ValueError):
-            continue
-        block = f"\n--- {rel} ---\n{snippet.strip()}\n"
-        chunks.append(block)
-        budget -= len(block)
-    return "\n".join(chunks)
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        s, e = stripped.find(open_ch), stripped.rfind(close_ch)
+        if 0 <= s < e:
+            try:
+                return json.loads(stripped[s : e + 1])
+            except json.JSONDecodeError:
+                pass
+    raise ValueError("no valid JSON payload found in agent output")
 
 
-def _verify_gradle_command_dry_run(
-    cwd: Path,
-    cmd: list[str],
-    *,
-    timeout_s: float = 30.0,
-) -> tuple[str, str]:
-    """Run `<gradle> <tasks> --dry-run` to distinguish verified, invalid, and unverified commands.
-
-    Returns `(status, reason)` where `status` is `'verified' | 'invalid' | 'unverified'`.
-    """
-    exe_name = Path(cmd[0]).name.lower()
-    if exe_name not in _GRADLE_EXECUTABLES:
-        return "unverified", f"non-Gradle executable {cmd[0]!r} (wrapper existence checked only)"
-    task_args = [arg for arg in cmd[1:] if arg != "--dry-run"]
-    if not task_args:
-        return "unverified", "no Gradle task specified"
-
-    exe_token = cmd[0]
-    if exe_token.startswith("./"):
-        script_path = cwd / exe_token[2:]
-        if not os.access(script_path, os.X_OK):
-            if script_path.suffix.lower() == ".bat":
-                return "unverified", f"{exe_token} is not executable on this host"
-            argv = ["sh", str(script_path), *task_args, "--dry-run", "--no-daemon", "--console=plain"]
-        else:
-            argv = [str(script_path), *task_args, "--dry-run", "--no-daemon", "--console=plain"]
-    else:
-        argv = [exe_token, *task_args, "--dry-run", "--no-daemon", "--console=plain"]
-
+def _require_safe_rel(repo: Path, raw: Any, *, field: str, kind: str = "any") -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ReconValidationError(f"{field}: expected non-empty relative path, got {raw!r}")
+    norm = raw.strip().replace("\\", "/")
+    if norm.startswith("/"):
+        raise ReconValidationError(f"{field}: absolute path forbidden: {raw!r}")
+    parts = PurePosixPath(norm).parts
+    if ".." in parts:
+        raise ReconValidationError(f"{field}: path traversal forbidden: {raw!r}")
+    rel = "." if norm in (".", "./") else PurePosixPath(norm).as_posix().lstrip("./") or "."
+    cand = repo if rel == "." else (repo / rel)
+    if cand.is_symlink():
+        raise ReconValidationError(f"{field}: symlink forbidden: {raw!r}")
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return "unverified", f"Gradle --dry-run timed out after {timeout_s:.0f}s"
-    except OSError as exc:
-        return "unverified", f"cannot execute {exe_token}: {exc}"
+        resolved = cand.resolve()
+        resolved.relative_to(repo.resolve())
+    except ValueError as exc:
+        raise ReconValidationError(f"{field}: path escapes repository root: {raw!r}") from exc
+    if kind == "dir" and not resolved.is_dir():
+        raise ReconValidationError(f"{field}: directory does not exist: {rel!r}")
+    if kind == "file" and not resolved.is_file():
+        raise ReconValidationError(f"{field}: file does not exist: {rel!r}")
+    if kind == "exists" and not resolved.exists():
+        raise ReconValidationError(f"{field}: path does not exist: {rel!r}")
+    return rel
 
-    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
-    if proc.returncode == 0:
-        if "SKIPPED" in combined or "BUILD SUCCESSFUL" in combined:
-            return "verified", ""
-        return "unverified", "wrapper exited 0 without Gradle `--dry-run` task output"
 
-    env_markers = (
-        "JAVA_HOME",
-        "Unable to locate a Java Runtime",
-        "java: not found",
-        "java: command not found",
-        "gradle-wrapper.jar",
-        "Permission denied",
-        "UnknownHostException",
-        "ConnectException",
-    )
-    tail_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-    tail = "; ".join(tail_lines[-4:])[:240] if tail_lines else f"exit code {proc.returncode}"
-    if any(m.lower() in combined.lower() for m in env_markers):
-        return "unverified", f"Gradle --dry-run unavailable in current environment ({tail})"
-    return "invalid", tail
+def _is_under(path_rel: str, prefix_rel: str) -> bool:
+    if prefix_rel == ".":
+        return True
+    p = prefix_rel.rstrip("/")
+    return path_rel == p or path_rel.startswith(p + "/")
+
+
+def validate_command_static(repo: Path, raw_cmd: Any, *, cwd_rel: str, field: str) -> tuple[str, ...]:
+    """Statically validate command tokens and CLI flags without executing any subprocess."""
+    if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(x, str) and x.strip() for x in raw_cmd):
+        raise ReconValidationError(f"{field}: must be a non-empty list of non-empty strings")
+    tokens = [x.strip() for x in raw_cmd]
+    for tok in tokens:
+        if _SHELL_META_RE.search(tok):
+            raise ReconValidationError(f"{field}: shell metacharacter forbidden in token {tok!r}")
+    exe = tokens[0]
+    exe_name = PurePosixPath(exe.replace("\\", "/")).name.lower()
+    if exe_name in _SHELL_WRAPPERS:
+        raise ReconValidationError(f"{field}: shell/wrapper binary {exe!r} is forbidden")
+    if "/" in exe or "\\" in exe or exe.startswith("."):
+        norm_exe = exe.replace("\\", "/")
+        if norm_exe.startswith("/") or ".." in PurePosixPath(norm_exe).parts:
+            raise ReconValidationError(f"{field}: unsafe executable path {exe!r}")
+        if exe_name not in _ALLOWED_WRAPPERS:
+            raise ReconValidationError(f"{field}: relative executable {exe!r} is not an allowed build wrapper")
+        cwd_dir = repo if cwd_rel == "." else (repo / cwd_rel)
+        wrapper_path = cwd_dir / norm_exe.lstrip("./")
+        if wrapper_path.is_symlink() or not wrapper_path.is_file():
+            raise ReconValidationError(f"{field}: wrapper {exe!r} missing or symlink in cwd {cwd_rel!r}")
+        try:
+            wrapper_path.resolve().relative_to(repo.resolve())
+        except ValueError as exc:
+            raise ReconValidationError(f"{field}: wrapper {exe!r} escapes repository") from exc
+    elif exe_name not in _ALLOWED_BARE_EXES:
+        raise ReconValidationError(f"{field}: executable {exe!r} is not in static allowlist")
+
+    args = tokens[1:]
+    if not args:
+        raise ReconValidationError(f"{field}: command must include explicit task/subcommand arguments")
+    if exe_name in _GRADLE_EXES:
+        tasks = 0
+        for arg in args:
+            if arg.startswith("-"):
+                if arg not in _SAFE_GRADLE_FLAGS:
+                    raise ReconValidationError(f"{field}: disallowed Gradle flag {arg!r}")
+            elif _TASK_SELECTOR_RE.match(arg):
+                tasks += 1
+            else:
+                raise ReconValidationError(f"{field}: invalid Gradle task selector {arg!r}")
+        if tasks == 0:
+            raise ReconValidationError(f"{field}: Gradle command must specify at least one task")
+    elif exe_name in _MAVEN_EXES:
+        goals = 0
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if arg in ("-pl", "--projects"):
+                if idx + 1 >= len(args) or ".." in args[idx + 1] or not _MAVEN_PL_RE.match(args[idx + 1]):
+                    raise ReconValidationError(f"{field}: invalid Maven -pl module list")
+                idx += 2
+                continue
+            if arg.startswith("-"):
+                if arg not in _SAFE_MAVEN_FLAGS:
+                    raise ReconValidationError(f"{field}: disallowed Maven flag {arg!r}")
+            elif _MAVEN_GOAL_RE.match(arg):
+                goals += 1
+            else:
+                raise ReconValidationError(f"{field}: invalid Maven goal {arg!r}")
+            idx += 1
+        if goals == 0:
+            raise ReconValidationError(f"{field}: Maven command must specify at least one phase/goal")
+    else:
+        for arg in args:
+            if arg in _INLINE_CODE_FLAGS or arg.startswith(("--eval=", "--import=", "--require=")):
+                raise ReconValidationError(f"{field}: inline code execution flag {arg!r} forbidden")
+            if ".." in PurePosixPath(arg.replace("\\", "/")).parts:
+                raise ReconValidationError(f"{field}: path traversal in argument {arg!r} forbidden")
+    return tuple(tokens)
 
 
 def validate_recon_plan(
     repo_root: str | Path,
     raw_plan: Any,
     *,
-    verify_gradle: bool = True,
-    dry_run_timeout_s: float = 30.0,
-) -> tuple[dict[str, Any], list[str]]:
-    """Mechanically verify directories, `./wrapper` executables, and Gradle `--dry-run` tasks in `ReconPlan`."""
+    repo_index: RepoIndex | None = None,
+    source: str | None = None,
+) -> ReconPlan:
+    """Fail-closed static validation of `ReconPlan` v2 against `RepoIndex` and filesystem facts."""
     repo = Path(repo_root).resolve()
     if not isinstance(raw_plan, dict):
-        return {}, ["recon output must be a JSON object"]
-    warnings: list[str] = []
-    out: dict[str, Any] = {}
-    verified_commands: dict[str, bool] = {}
-    unverified_reasons: dict[str, str] = {}
+        raise ReconValidationError("ReconPlan output must be a JSON object")
+    if raw_plan.get("schema_version") != RECON_SCHEMA_VERSION:
+        raise ReconValidationError(
+            f"ReconPlan schema_version must be {RECON_SCHEMA_VERSION}, got {raw_plan.get('schema_version')!r}"
+        )
+    idx = repo_index or build_repo_index(repo, source)
+    top_tool = str(raw_plan.get("build_tool") or "").strip().lower()
+    if top_tool not in _ALLOWED_BUILD_TOOLS:
+        raise ReconValidationError(f"unsupported build_tool {top_tool!r}")
 
-    for dir_key in ("root", "build_cwd", "test_cwd"):
-        if dir_key in raw_plan and raw_plan[dir_key] is not None:
-            valid_dir = _is_safe_existing_dir(repo, str(raw_plan[dir_key]))
-            if valid_dir is not None:
-                out[dir_key] = valid_dir
-            else:
-                warnings.append(f"recon {dir_key}={raw_plan[dir_key]!r} does not exist; dropped")
+    raw_mods = raw_plan.get("modules")
+    if not isinstance(raw_mods, list) or not raw_mods:
+        raise ReconValidationError("ReconPlan `modules` must be a non-empty list")
 
-    for cmd_key, cwd_key in (("build_command", "build_cwd"), ("test_command", "test_cwd")):
-        val = raw_plan.get(cmd_key)
-        if isinstance(val, list) and val and all(isinstance(x, str) and x.strip() for x in val):
-            cmd = [x.strip() for x in val]
-            cwd_rel = out.get(cwd_key) or out.get("root") or "."
-            exe = cmd[0]
-            if exe.startswith("./") and not (repo / cwd_rel / exe[2:]).is_file():
-                warnings.append(f"recon {cmd_key} wrapper {exe!r} missing in {cwd_rel!r}; dropped")
-                continue
-            if verify_gradle and Path(exe).name.lower() in _GRADLE_EXECUTABLES:
-                status, reason = _verify_gradle_command_dry_run(
-                    repo / cwd_rel, cmd, timeout_s=dry_run_timeout_s,
-                )
-                if status == "invalid":
-                    warnings.append(f"recon {cmd_key} {cmd!r} failed Gradle --dry-run ({reason}); dropped")
-                    continue
-                if status == "verified":
-                    out[cmd_key] = cmd
-                    verified_commands[cmd_key] = True
-                else:
-                    out[cmd_key] = cmd
-                    verified_commands[cmd_key] = False
-                    unverified_reasons[cmd_key] = reason
-            else:
-                out[cmd_key] = cmd
-                verified_commands[cmd_key] = False
-                unverified_reasons[cmd_key] = (
-                    "Gradle --dry-run verification disabled"
-                    if Path(exe).name.lower() in _GRADLE_EXECUTABLES
-                    else f"non-Gradle command ({exe}); task graph not pre-verified via Gradle"
-                )
+    modules: list[ReconModule] = []
+    seen_names: set[str] = set()
+    seen_roots: set[str] = set()
+    all_src_roots: list[str] = []
+    all_test_roots: list[str] = []
+    for i, m in enumerate(raw_mods):
+        loc = f"modules[{i}]"
+        if not isinstance(m, dict):
+            raise ReconValidationError(f"{loc}: must be an object")
+        name = str(m.get("name") or "").strip()
+        if not name or name in seen_names:
+            raise ReconValidationError(f"{loc}.name: invalid or duplicate module name {name!r}")
+        seen_names.add(name)
+        m_root = _require_safe_rel(repo, m.get("root"), field=f"{loc}.root", kind="dir")
+        if m_root in seen_roots:
+            raise ReconValidationError(f"{loc}.root: duplicate module root {m_root!r}")
+        seen_roots.add(m_root)
+        b_file = ""
+        if m.get("build_file"):
+            b_file = _require_safe_rel(repo, m.get("build_file"), field=f"{loc}.build_file", kind="file")
+            if not _is_under(b_file, m_root):
+                raise ReconValidationError(f"{loc}.build_file {b_file!r} is not under module root {m_root!r}")
+        m_tool = str(m.get("build_tool") or top_tool).strip().lower()
+        if m_tool not in _ALLOWED_BUILD_TOOLS:
+            raise ReconValidationError(f"{loc}.build_tool: unsupported {m_tool!r}")
 
-    if verified_commands:
-        out["verified_commands"] = verified_commands
-    if unverified_reasons:
-        out["unverified_reasons"] = unverified_reasons
+        raw_sr = m.get("source_roots")
+        raw_tr = m.get("test_roots")
+        if not isinstance(raw_sr, list) or not isinstance(raw_tr, list):
+            raise ReconValidationError(f"{loc}: `source_roots` and `test_roots` must be lists")
+        s_roots = tuple(_require_safe_rel(repo, p, field=f"{loc}.source_roots", kind="dir") for p in raw_sr)
+        t_roots = tuple(_require_safe_rel(repo, p, field=f"{loc}.test_roots", kind="dir") for p in raw_tr)
+        for sr in s_roots:
+            if any(_is_under(sr, prev) or _is_under(prev, sr) for prev in all_src_roots):
+                raise ReconValidationError(f"{loc}.source_roots: overlapping source root {sr!r}")
+            all_src_roots.append(sr)
+        for tr in t_roots:
+            if any(_is_under(tr, prev) or _is_under(prev, tr) for prev in all_test_roots):
+                raise ReconValidationError(f"{loc}.test_roots: overlapping test root {tr!r}")
+            all_test_roots.append(tr)
 
-    if isinstance(raw_plan.get("build_tool"), str) and raw_plan["build_tool"].strip():
-        out["build_tool"] = raw_plan["build_tool"].strip().lower()
-    if isinstance(raw_plan.get("source_artifact"), str) and raw_plan["source_artifact"].strip():
-        sa = raw_plan["source_artifact"].strip().replace("\\", "/")
-        if not sa.startswith("/") and ".." not in PurePosixPath(sa).parts:
-            out["source_artifact"] = sa
-    if isinstance(raw_plan.get("interpreter"), list) and all(isinstance(x, str) and x.strip() for x in raw_plan["interpreter"]):
-        out["interpreter"] = [x.strip() for x in raw_plan["interpreter"]]
-    if isinstance(raw_plan.get("protocols"), list):
-        out["protocols"] = [
-            str(p).strip().lower() for p in raw_plan["protocols"]
-            if str(p).strip().lower() in ("cli", "http", "kafka", "tcp")
+        b_cwd = _require_safe_rel(repo, m.get("build_cwd", "."), field=f"{loc}.build_cwd", kind="dir")
+        t_cwd = _require_safe_rel(repo, m.get("test_cwd", "."), field=f"{loc}.test_cwd", kind="dir")
+        b_cmd = (
+            validate_command_static(repo, m["build_command"], cwd_rel=b_cwd, field=f"{loc}.build_command")
+            if m.get("build_command")
+            else ()
+        )
+        t_cmd = (
+            validate_command_static(repo, m["test_command"], cwd_rel=t_cwd, field=f"{loc}.test_command")
+            if m.get("test_command")
+            else ()
+        )
+        sa: str | None = None
+        if m.get("source_artifact"):
+            sa = _require_safe_rel(repo, m["source_artifact"], field=f"{loc}.source_artifact", kind="any")
+        interp: tuple[str, ...] = ()
+        if m.get("interpreter"):
+            raw_interp = m["interpreter"]
+            if not isinstance(raw_interp, list) or not all(isinstance(x, str) and x.strip() for x in raw_interp):
+                raise ReconValidationError(f"{loc}.interpreter: must be a list of non-empty strings")
+            for tok in raw_interp:
+                if tok.strip() in _INLINE_CODE_FLAGS or _SHELL_META_RE.search(tok):
+                    raise ReconValidationError(f"{loc}.interpreter: unsafe token {tok!r}")
+            interp = tuple(x.strip() for x in raw_interp)
+        modules.append(ReconModule(
+            name=name, root=m_root, build_file=b_file, build_tool=m_tool,
+            source_roots=s_roots, test_roots=t_roots,
+            build_command=b_cmd, build_cwd=b_cwd, test_command=t_cmd, test_cwd=t_cwd,
+            source_artifact=sa, interpreter=interp,
+        ))
+
+    raw_targets = raw_plan.get("target_modules")
+    if not isinstance(raw_targets, list) or not raw_targets or not all(isinstance(x, str) for x in raw_targets):
+        raise ReconValidationError("ReconPlan `target_modules` must be a non-empty list of module names")
+    target_modules = tuple(dict.fromkeys(x.strip() for x in raw_targets if x.strip()))
+    unknown_targets = [t for t in target_modules if t not in seen_names]
+    if not target_modules or unknown_targets:
+        raise ReconValidationError(f"ReconPlan `target_modules` references unknown module(s): {unknown_targets}")
+
+    norm_src = idx.target_source
+    if norm_src != ".":
+        mod_by_name = {m.name: m for m in modules}
+        matching_targets = [
+            t for t in target_modules
+            if _is_under(norm_src, mod_by_name[t].root) or _is_under(mod_by_name[t].root, norm_src)
         ]
-    if isinstance(raw_plan.get("modules"), list):
-        valid_mods: list[dict[str, str]] = []
-        for m in raw_plan["modules"]:
-            if isinstance(m, dict) and m.get("root"):
-                vdir = _is_safe_existing_dir(repo, str(m["root"]))
-                if vdir is not None:
-                    valid_mods.append({"name": str(m.get("name") or vdir.replace("/", "-")), "root": vdir})
-                else:
-                    warnings.append(f"recon module root {m.get('root')!r} does not exist; dropped")
-        if valid_mods:
-            out["modules"] = valid_mods
-    return out, warnings
-
-
-def _readonly_tool_policy(masked_paths: Sequence[str] = ()) -> ToolPolicy:
-    return ToolPolicy(
-        allow_write=False,
-        allow_shell=False,
-        excluded_tools=("write", "edit", "bash", "shell"),
-        read_only_paths=(".",),
-        masked_paths=tuple(masked_paths),
-    )
-
-
-def run_adopt_pre_analysis(
-    repo_root: str | Path,
-    driver: AgentDriver,
-    *,
-    source: str | None = None,
-    cache_path: Path | None = None,
-    transcript_dir: Path | None = None,
-    timeout_s: int = 300,
-    max_workers: int = 3,
-    masked_paths: Sequence[str] = (),
-    env_allowlist: tuple[str, ...] | None = None,
-    on_progress: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    """Run (or load cached) read-only Recon + parallel Module Test-Mapper small agents."""
-    if cache_path is not None and cache_path.is_file():
-        return json.loads(cache_path.read_text(encoding="utf-8"))
-
-    repo = Path(repo_root).resolve()
-    all_tests, test_meta = _scan_test_whitelist(repo)
-    all_headings = _index_doc_headings(repo)
-    snippets = _collect_build_and_ci_snippets(repo, source)
-    ro_policy = _readonly_tool_policy(masked_paths)
-
-    # 1. Repo Recon Small Agent (1 call per repo)
-    recon_prompt = (
-        "# Repo Recon Sub-Agent (Read-Only)\n\n"
-        f"Target source: `{source or '.'}`\n"
-        "Inspect the build/CI snippets below and output ONLY a JSON object:\n"
-        '`{"build_tool": "gradle|maven|node|python", "root": ".", "build_cwd": ".", '
-        '"build_command": [...], "source_artifact": "...", "interpreter": [...], '
-        '"test_cwd": ".", "test_command": [...], "protocols": ["http", ...], '
-        '"modules": [{"name": "...", "root": "..."}]}`\n\n'
-        f"{snippets}\n"
-    )
-    t_recon = (transcript_dir / "recon-build.log") if transcript_dir else (repo / ".factory-recon.log")
-    task_kwargs: dict[str, Any] = {
-        "role": "recon",
-        "workdir": repo,
-        "prompt": recon_prompt,
-        "timeout_s": min(timeout_s, 300),
-        "tool_policy": ro_policy,
-        "transcript_path": t_recon,
-        "on_progress": on_progress,
-    }
-    if env_allowlist is not None:
-        task_kwargs["env_allowlist"] = env_allowlist
-
-    warnings: list[str] = []
-    recon_plan: dict[str, Any] = {}
-    res_recon = driver.run(AgentTask(**task_kwargs))
-    if res_recon.exit_code == 0:
-        try:
-            raw_obj = extract_json_payload(read_result_output(res_recon))
-            recon_plan, w_recon = validate_recon_plan(repo, raw_obj)
-            warnings.extend(w_recon)
-        except (ValueError, json.JSONDecodeError) as exc:
-            warnings.append(f"recon JSON parse failed: {exc}")
-    else:
-        warnings.append(f"recon agent exited {res_recon.exit_code}")
-
-    # Scope modules to target source (resolving `.../src/main/java` to its enclosing module root)
-    resolved_source_mod = _infer_source_module_rel(repo, source)
-    target_rel = str(recon_plan.get("root") or "").strip()
-    raw_mods = (
-        [(m["name"], m["root"]) for m in recon_plan["modules"]]
-        if recon_plan.get("modules")
-        else _discover_modules(repo)
-    )
-    if resolved_source_mod and resolved_source_mod != ".":
-        scoped = [
-            (n, r) for n, r in raw_mods
-            if r != "." and (
-                resolved_source_mod == r
-                or resolved_source_mod.startswith(r + "/")
-                or r.startswith(resolved_source_mod + "/")
+        if not matching_targets:
+            raise ReconValidationError(
+                f"target_modules {list(target_modules)} do not cover requested --source {norm_src!r}"
             )
-        ]
-        if scoped:
-            raw_mods = scoped
-        else:
-            raw_mods = [(Path(resolved_source_mod).name, resolved_source_mod)]
-    elif source and source != "." and target_rel and target_rel != ".":
-        raw_mods = [(target_rel.replace("/", "-"), target_rel)]
 
-    # Build AdoptModules with main source file lists for semantic context
-    modules_with_main: list[tuple[AdoptModule, list[str]]] = []
-    for mod_name, mod_rel in raw_mods:
-        prefix = "" if mod_rel == "." else mod_rel.rstrip("/") + "/"
-        mod_tests = tuple(t for t in all_tests if not prefix or t.startswith(prefix))
-        if not mod_tests:
+    raw_excl = raw_plan.get("excluded_test_paths") or []
+    if not isinstance(raw_excl, list):
+        raise ReconValidationError("`excluded_test_paths` must be a list")
+    excluded: list[ExcludedTestPath] = []
+    for i, item in enumerate(raw_excl):
+        if not isinstance(item, dict):
+            raise ReconValidationError(f"excluded_test_paths[{i}] must be an object")
+        ep = _require_safe_rel(repo, item.get("path"), field=f"excluded_test_paths[{i}].path", kind="exists")
+        reason = str(item.get("reason") or "").strip()
+        if not reason:
+            raise ReconValidationError(f"excluded_test_paths[{i}].reason must be non-empty")
+        excluded.append(ExcludedTestPath(path=ep, reason=reason))
+
+    docs = tuple(_require_safe_rel(repo, d, field="docs", kind="file") for d in (raw_plan.get("docs") or []))
+    raw_protos = raw_plan.get("protocols") or []
+    if not isinstance(raw_protos, list):
+        raise ReconValidationError("`protocols` must be a list")
+    protocols: list[str] = []
+    for p in raw_protos:
+        ps = str(p).strip().lower()
+        if ps not in ("cli", "http", "kafka", "tcp"):
+            raise ReconValidationError(f"unsupported protocol {p!r}")
+        if ps not in protocols:
+            protocols.append(ps)
+
+    raw_ev = raw_plan.get("evidence")
+    if not isinstance(raw_ev, list) or not raw_ev:
+        raise ReconValidationError("ReconPlan `evidence` must be a non-empty list")
+    evidence: list[ReconEvidence] = []
+    for i, ev in enumerate(raw_ev):
+        if not isinstance(ev, dict) or not str(ev.get("reason") or "").strip():
+            raise ReconValidationError(f"evidence[{i}] must include existing `path` and non-empty `reason`")
+        ev_path = _require_safe_rel(repo, ev.get("path"), field=f"evidence[{i}].path", kind="file")
+        evidence.append(ReconEvidence(path=ev_path, reason=str(ev["reason"]).strip()))
+
+    # Orphan test conservation: every in-scope RepoIndex candidate test file must be in (test_roots XOR excluded)
+    mod_by_name = {m.name: m for m in modules}
+    target_roots = [mod_by_name[t].root for t in target_modules]
+    orphans: list[str] = []
+    overlaps: list[str] = []
+    out_of_scope_count = 0
+    for tf in idx.candidate_test_files:
+        in_target_scope = norm_src == "." or any(_is_under(tf, tr) for tr in target_roots) or _is_under(tf, norm_src)
+        if not in_target_scope:
+            out_of_scope_count += 1
             continue
-        mod_heads = tuple(
-            h for p, hs in all_headings.items() if (not prefix or p.startswith(prefix)) for h in hs
-        )[:30]
-        mod_dir = repo if mod_rel == "." else (repo / mod_rel)
-        main_files: list[str] = []
-        src_main = mod_dir / "src" / "main"
-        scan_src = src_main if src_main.is_dir() else mod_dir
-        for dp, dns, fns in os.walk(scan_src, followlinks=False):
-            dns[:] = sorted(d for d in dns if d not in _SKIP_DIRS and d not in ("test", "tests"))
-            for fn in sorted(fns):
-                if fn.endswith((".java", ".kt", ".py", ".ts", ".js")) and not fn.startswith("test_"):
-                    main_files.append((Path(dp) / fn).relative_to(repo).as_posix())
-                    if len(main_files) >= 40:
-                        break
-            if len(main_files) >= 40:
+        in_test_root = any(_is_under(tf, tr) for m in modules for tr in m.test_roots)
+        in_excluded = any(_is_under(tf, ex.path) for ex in excluded)
+        if in_test_root and in_excluded:
+            overlaps.append(tf)
+        elif not in_test_root and not in_excluded:
+            orphans.append(tf)
+    if overlaps:
+        raise ReconValidationError(f"test file(s) simultaneously in test_roots and excluded_test_paths: {overlaps[:10]}")
+    if orphans:
+        raise ReconValidationError(
+            f"orphan test file(s) omitted from both test_roots and excluded_test_paths: {orphans[:10]}"
+        )
+
+    return ReconPlan(
+        schema_version=RECON_SCHEMA_VERSION,
+        build_tool=top_tool,
+        target_modules=target_modules,
+        modules=tuple(modules),
+        excluded_test_paths=tuple(excluded),
+        docs=docs,
+        protocols=tuple(protocols),
+        evidence=tuple(evidence),
+        command_status="structurally_valid",
+        out_of_target_scope_tests=out_of_scope_count,
+    )
+
+
+def resolve_runner_mapping(plan: ReconPlan, *, has_trace_candidates: bool = False) -> dict[str, Any]:
+    """Deterministically map `ReconPlan.modules[]` to a single-feature `runner.yaml` dict."""
+    mod_by_name = {m.name: m for m in plan.modules}
+    targets = [mod_by_name[name] for name in plan.target_modules]
+    if len(targets) == 1:
+        m = targets[0]
+        runner: dict[str, Any] = {"root": m.root}
+        if m.build_command:
+            runner["build"] = list(m.build_command)
+            runner["build_cwd"] = m.build_cwd
+        if m.test_command:
+            runner["test_command"] = list(m.test_command)
+            runner["test_cwd"] = m.test_cwd
+        if m.source_artifact:
+            prefix = "" if m.root == "." else m.root.rstrip("/") + "/"
+            runner["source"] = (
+                m.source_artifact[len(prefix) :]
+                if prefix and m.source_artifact.startswith(prefix)
+                else m.source_artifact
+            )
+        if m.interpreter:
+            runner["interpreter"] = list(m.interpreter)
+        return runner
+
+    guidance = ", ".join(f"`factory adopt --source {m.root}`" for m in targets)
+    tools = {m.build_tool for m in targets}
+    if has_trace_candidates:
+        raise MultiModuleScopeError(
+            f"cannot map {len(targets)} modules with `kind: trace` artifacts into one runner.yaml; "
+            f"adopt per module: {guidance}"
+        )
+    if len(tools) > 1 or next(iter(tools)) not in ("gradle", "maven"):
+        raise MultiModuleScopeError(
+            f"heterogeneous or non-aggregatable multi-module target ({sorted(tools)}); "
+            f"adopt per module: {guidance}"
+        )
+    if any(not m.test_command for m in targets):
+        raise MultiModuleScopeError(f"all target modules must declare test_command for aggregation; use {guidance}")
+    exe_cwd_pairs = {(m.test_cwd, m.test_command[0]) for m in targets}
+    if len(exe_cwd_pairs) > 1:
+        raise MultiModuleScopeError(
+            f"target modules do not share a single wrapper and test_cwd ({sorted(exe_cwd_pairs)}); use {guidance}"
+        )
+    test_cwd, exe = next(iter(exe_cwd_pairs))
+    tool = next(iter(tools))
+    if tool == "gradle":
+        tasks = list(dict.fromkeys(arg for m in targets for arg in m.test_command[1:] if not arg.startswith("-")))
+        flags = list(dict.fromkeys(arg for m in targets for arg in m.test_command[1:] if arg.startswith("-")))
+        agg_test = [exe, *tasks, *flags]
+    else:
+        proj_roots = list(dict.fromkeys(m.root for m in targets if m.root != "."))
+        goals: list[str] = []
+        flags = []
+        for m in targets:
+            it = iter(m.test_command[1:])
+            for tok in it:
+                if tok in ("-pl", "--projects"):
+                    proj_roots.extend(p for p in next(it, "").split(",") if p)
+                elif tok.startswith("-"):
+                    flags.append(tok)
+                else:
+                    goals.append(tok)
+        pl_args = ["-pl", ",".join(dict.fromkeys(proj_roots))] if proj_roots else []
+        agg_test = [exe, *pl_args, *dict.fromkeys(goals), *dict.fromkeys(flags)]
+    agg_runner: dict[str, Any] = {"root": ".", "test_cwd": test_cwd, "test_command": agg_test}
+    sub_roots = [m.root for m in targets if m.root != "."]
+    if sub_roots:
+        if tool == "gradle":
+            agg_runner["report_path"] = [f"{r}/build/test-results" for r in sub_roots]
+        else:
+            agg_runner["report_path"] = [
+                p for r in sub_roots for p in (f"{r}/target/surefire-reports", f"{r}/target/failsafe-reports")
+            ]
+    return agg_runner
+
+
+def compute_recon_cache_key(
+    *,
+    repo_index: RepoIndex,
+    git_head_sha: str,
+    dirty_status_sha256: str,
+    target_source: str,
+    driver_signature: str,
+) -> str:
+    payload = "|".join([
+        f"schema={RECON_SCHEMA_VERSION}",
+        f"prompt={RECON_PROMPT_VERSION}",
+        f"head={git_head_sha}",
+        f"dirty={dirty_status_sha256}",
+        f"index={repo_index.index_sha256}",
+        f"source={target_source}",
+        f"driver={driver_signature}",
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _class_aliases_for_test_file(repo: Path, rel_path: str) -> tuple[str, ...]:
+    aliases = [rel_path]
+    if rel_path.endswith((".java", ".kt")):
+        stem = PurePosixPath(rel_path).stem
+        fqcn = ""
+        for marker in ("src/test/java/", "src/test/kotlin/", "test/java/", "test/kotlin/"):
+            pos = rel_path.find(marker)
+            if pos >= 0:
+                pkg_rel = PurePosixPath(rel_path[pos + len(marker) :]).parent.as_posix()
+                fqcn = f"{pkg_rel.replace('/', '.')}.{stem}" if pkg_rel != "." else stem
                 break
-        modules_with_main.append((AdoptModule(mod_name, mod_rel, mod_tests, mod_heads), main_files))
-
-    # 2. Parallel Module Test-Mapper Small Agents
-    def _map_one(idx_and_item: tuple[int, tuple[AdoptModule, list[str]]]) -> list[BehaviorCandidate]:
-        idx, (mod, mfiles) = idx_and_item
-        t_mod = (transcript_dir / f"recon-mapper-{idx}-{mod.name}.log") if transcript_dir else None
-
-        def _call_driver(p: str) -> str:
-            kw = dict(task_kwargs, prompt=p, transcript_path=t_mod)
-            r = driver.run(AgentTask(**kw))
-            if r.exit_code != 0:
-                raise ValueError(f"mapper exited {r.exit_code}")
-            return read_result_output(r)
-
-        return extract_module_behaviors(mod, extractor=_call_driver, test_meta=test_meta, main_files=mfiles)
-
-    all_candidates: list[BehaviorCandidate] = []
-    if modules_with_main:
-        workers = max(1, min(max_workers, len(modules_with_main)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_map_one, (i, item)) for i, item in enumerate(modules_with_main, 1)]
-            for fut, (mod, _) in zip(futures, modules_with_main):
-                try:
-                    all_candidates.extend(fut.result())
-                except Exception as exc:  # noqa: BLE001
-                    warnings.append(f"mapper for {mod.name} failed ({exc}); using deterministic fallback")
-                    all_candidates.extend(extract_module_behaviors(mod, extractor=None))
-
-    grounded, w_ground = ground_candidates_against_whitelist(all_candidates, test_meta)
-    warnings.extend(w_ground)
-    behaviors, gaps = merge_and_assign_ids(grounded)
-
-    payload: dict[str, Any] = {
-        "recon_plan": recon_plan,
-        "behaviors": behaviors,
-        "gaps": gaps,
-        "warnings": warnings,
-    }
-    if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return payload
+        if not fqcn:
+            try:
+                head = (repo / rel_path).read_text(encoding="utf-8", errors="replace")[:2048]
+            except OSError:
+                head = ""
+            m = _JAVA_PKG_RE.search(head)
+            fqcn = f"{m.group(1)}.{stem}" if m else stem
+        if fqcn not in aliases:
+            aliases.append(fqcn)
+        if stem not in aliases:
+            aliases.append(stem)
+    return tuple(aliases)
 
 
-def format_pre_analysis_brief(pre: dict[str, Any]) -> str:
-    """Render grounded pre-analysis JSON into a concise Markdown brief for the final Contract Agent.
+def ground_candidates_to_test_files(
+    repo: Path,
+    candidates: Sequence[BehaviorCandidate],
+    allowed_test_files: Sequence[str],
+) -> tuple[list[BehaviorCandidate], list[str]]:
+    """Ground Mapper selectors strictly to real file/class identifiers (zero method-level regex)."""
+    alias_to_canonical: dict[str, str] = {}
+    ambiguous_simple: set[str] = set()
+    for rel in sorted(dict.fromkeys(allowed_test_files)):
+        aliases = _class_aliases_for_test_file(repo, rel)
+        canonical = aliases[1] if len(aliases) >= 2 and rel.endswith((".java", ".kt")) else rel
+        for al in aliases:
+            if al in alias_to_canonical and alias_to_canonical[al] != canonical:
+                ambiguous_simple.add(al)
+            else:
+                alias_to_canonical[al] = canonical
+    for amb in ambiguous_simple:
+        alias_to_canonical.pop(amb, None)
 
-    Strictly separates Gradle `--dry-run`-verified commands from unverified candidate commands so
-    neither initial discovery nor targeted repair prompts falsely label unverified tasks as verified.
-    """
-    plan = pre.get("recon_plan") or {}
-    behaviors = pre.get("behaviors") or []
-    gaps = pre.get("gaps") or []
-    if not plan and not behaviors and not gaps:
-        return ""
-
-    verified_cmds = plan.get("verified_commands") if isinstance(plan.get("verified_commands"), dict) else {}
-    unverified_reasons = plan.get("unverified_reasons") if isinstance(plan.get("unverified_reasons"), dict) else {}
-    cmd_keys = ("build_command", "test_command")
-    meta_keys = ("build_tool", "root", "build_cwd", "source_artifact", "interpreter", "test_cwd", "protocols")
-    verified_present = [k for k in cmd_keys if k in plan and verified_cmds.get(k) is True]
-    unverified_present = [k for k in cmd_keys if k in plan and verified_cmds.get(k) is not True]
-    meta_present = [k for k in meta_keys if k in plan]
-
-    lines = [
-        "## Pre-Analysis Brief (Recon & Grounded Test Whitelist)",
-        "",
-        "Pre-analysis sub-agents inspected build/CI configs and mapped existing tests against the on-disk whitelist.",
-    ]
-    if verified_present:
-        lines.extend([
-            "",
-            "### Verified Gradle Commands (`--dry-run` Verified)",
-            "Only the command(s) below were executed and verified via Gradle `--dry-run`:",
-        ])
-        for k in verified_present:
-            lines.append(f"- `{k}` [VERIFIED]: `{plan[k]}`")
-    if meta_present or unverified_present:
-        lines.extend([
-            "",
-            "### Candidate Build & Runner Settings (Unverified — Cross-Check Before Using)",
-            "Do NOT blindly trust unverified candidate commands below; cross-check project paths against `settings.gradle(.kts)` / `discover`:",
-        ])
-        for k in meta_present:
-            lines.append(f"- `{k}`: `{plan[k]}`")
-        for k in unverified_present:
-            reason = unverified_reasons.get(k) or "not verified by Gradle --dry-run"
-            lines.append(f"- `{k}` [UNVERIFIED — {reason}]: `{plan[k]}`")
-    if behaviors:
-        lines.append("")
-        lines.append("### Grounded `behavior -> evidence.tests` Candidates")
-        for beh in behaviors:
-            tests = (beh.get("evidence") or {}).get("tests") or []
-            reqs = beh.get("requirements") or []
-            lines.append(f"- `{beh['id']}` ({beh['title']}) reqs={reqs} -> tests=`{tests}`")
-    if gaps:
-        lines.append("")
-        lines.append("### Identified Test Gaps (Do NOT fabricate or map smoke tests)")
-        for g in gaps:
-            lines.append(f"- [GAP] ({g.get('module', '-')}) {g.get('title', '')}")
-    return "\n".join(lines) + "\n"
+    grounded: list[BehaviorCandidate] = []
+    warnings: list[str] = []
+    for cand in candidates:
+        if cand.is_gap or not cand.tests:
+            grounded.append(BehaviorCandidate(cand.module, cand.title, cand.requirements, (), cand.tag, True))
+            continue
+        valid: list[str] = []
+        for sel in cand.tests:
+            s = str(sel).strip()
+            if s in alias_to_canonical:
+                canon = alias_to_canonical[s]
+                if canon not in valid:
+                    valid.append(canon)
+            else:
+                warnings.append(f"{cand.module}: rejected ungrounded selector {s!r} on {cand.title!r}")
+        if valid:
+            grounded.append(BehaviorCandidate(cand.module, cand.title, cand.requirements, tuple(valid), cand.tag, False))
+        else:
+            grounded.append(BehaviorCandidate(cand.module, cand.title, cand.requirements, (), None, True))
+    return grounded, warnings
 
 
 def merge_and_assign_ids(
@@ -875,88 +664,419 @@ def merge_and_assign_ids(
     seq = 1
     for cand in ordered:
         if cand.is_gap:
-            gaps.append({"module": cand.module, "title": cand.title, "requirements": list(cand.requirements), "status": "GAP"})
+            gaps.append({
+                "module": cand.module, "title": cand.title,
+                "requirements": list(cand.requirements), "status": "GAP",
+            })
             continue
         bid = f"{prefix}-{seq:03d}"
         seq += 1
+        ev: dict[str, Any] = {"kind": "test", "tests": list(cand.tests)}
+        if cand.tag:
+            ev["tag"] = cand.tag
         behaviors.append({
             "id": bid,
             "title": cand.title,
-            "requirements": list(cand.requirements) or ["FR-UNMAPPED"],
-            "evidence": {"kind": "test", "tests": list(cand.tests), "tag": bid},
+            "requirements": list(cand.requirements) or [f"FR-{seq - 1:03d}"],
+            "evidence": ev,
         })
     return behaviors, gaps
 
 
-def inject_junit_tag(
-    file_path: str | Path,
-    behavior_id: str,
+def extract_module_behaviors(
+    module: AdoptModule,
     *,
-    target_method: str | None = None,
-) -> bool:
-    path = Path(file_path)
-    text = path.read_text(encoding="utf-8")
-    tag_expr = f'@Tag("{behavior_id}")'
-    if tag_expr in text:
-        return False
-    lines = text.splitlines(keepends=True)
-    if not lines:
-        return False
-    eol = "\r\n" if lines[0].endswith("\r\n") else "\n"
-    if not any(ln.strip() == _TAG_IMPORT for ln in lines):
-        insert_at = 0
-        for idx, ln in enumerate(lines):
-            s = ln.strip()
-            if s.startswith("import "):
-                insert_at = idx + 1
-            elif s.startswith("package ") and insert_at == 0:
-                insert_at = idx + 1
-        lines.insert(insert_at, f"{_TAG_IMPORT}{eol}")
-
-    placed = False
-    if target_method:
-        for idx, ln in enumerate(lines):
-            m = _JAVA_METHOD_RE.match(ln)
-            if m and m.group(2) == target_method:
-                anno_idx = idx
-                while anno_idx > 0 and lines[anno_idx - 1].lstrip().startswith("@"):
-                    anno_idx -= 1
-                lines.insert(anno_idx, f"{m.group(1)}{tag_expr}{eol}")
-                placed = True
-                break
-    if not placed:
-        for idx, ln in enumerate(lines):
-            m = _JAVA_CLASS_RE.match(ln)
-            if m:
-                lines.insert(idx, f"{m.group(1)}{tag_expr}{eol}")
-                placed = True
-                break
-    if not placed:
-        return False
-    path.write_text("".join(lines), encoding="utf-8")
-    return True
-
-
-def verify_tag_only_diff(repo_root: str | Path, base_ref: str = "HEAD") -> tuple[bool, list[str]]:
-    repo = Path(repo_root).resolve()
-    proc = subprocess.run(
-        ["git", "diff", "-U0", base_ref],
-        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    repo_root: Path | None = None,
+    extractor: Callable[[str], str] | None = None,
+    main_files: Sequence[str] = (),
+) -> list[BehaviorCandidate]:
+    if extractor is None:
+        return [
+            BehaviorCandidate(
+                module=module.name,
+                title=f"Baseline behavior covered by {PurePosixPath(tf).stem}",
+                requirements=(f"FR-{idx:03d}",),
+                tests=(tf,),
+            )
+            for idx, tf in enumerate(module.test_files, 1)
+        ]
+    allowed_lines: list[str] = []
+    for tf in module.test_files[:100]:
+        aliases = _class_aliases_for_test_file(repo_root, tf) if repo_root else (tf,)
+        selector = aliases[1] if len(aliases) >= 2 and tf.endswith((".java", ".kt")) else tf
+        allowed_lines.append(f"- `{selector}` (file: `{tf}`)")
+    prompt = (
+        f"# Module Test-Mapper Sub-Agent (`{module.name}`, Read-Only)\n\n"
+        f"Module root: `{module.root}`\n"
+        "Map business behaviors ONLY to class/file selectors from the allowed list below (do NOT append `#method`). "
+        "Output ONLY a JSON array of objects: "
+        '`[{"title": "...", "requirements": ["FR-001"], "tests": ["..."], "tag": null, "is_gap": false}]`\n\n'
+        "## Main Source Files\n" + ("\n".join(f"- `{p}`" for p in main_files[:40]) or "- (none)") + "\n\n"
+        "## Allowed Test Selectors (Closed Set)\n" + ("\n".join(allowed_lines) or "- (none)") + "\n"
     )
-    if proc.returncode != 0:
-        return False, [f"git diff failed: {proc.stderr.strip()}"]
-    errors: list[str] = []
-    cur_file = ""
-    for line in proc.stdout.splitlines():
-        if line.startswith("+++ b/"):
-            cur_file = line[6:].strip()
+    raw = extract_json_payload(extractor(prompt))
+    items = raw.get("behaviors", []) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise ValueError("mapper output must be a JSON array")
+    out: list[BehaviorCandidate] = []
+    for item in items:
+        if not isinstance(item, dict) or not str(item.get("title") or "").strip():
             continue
-        if line.startswith(("--- ", "+++ ", "@@", "diff --git ", "index ")) or not cur_file.endswith(".java"):
+        tests = tuple(str(t).strip() for t in (item.get("tests") or ()) if str(t).strip())
+        reqs = tuple(str(r).strip() for r in (item.get("requirements") or ()) if str(r).strip())
+        is_gap = bool(item.get("is_gap")) or not tests
+        tag = str(item["tag"]).strip() if item.get("tag") else None
+        out.append(BehaviorCandidate(module.name, str(item["title"]).strip(), reqs, () if is_gap else tests, tag, is_gap))
+    return out
+
+
+def _build_recon_prompt(repo: Path, idx: RepoIndex) -> str:
+    snippets: list[str] = []
+    budget = 14000
+    for rel in (*idx.build_files[:20], *idx.ci_files[:6]):
+        try:
+            body = (repo / rel).read_text(encoding="utf-8", errors="replace")[:2000]
+        except OSError:
             continue
-        if line.startswith("-"):
-            errors.append(f"{cur_file}: disallowed deletion/modification in ADOPT: {line[1:].strip()}")
-        elif line.startswith("+"):
-            added = line[1:].strip()
-            if added and added != _TAG_IMPORT and not _TAG_LINE_RE.match(added):
-                errors.append(f"{cur_file}: disallowed addition in ADOPT: {added}")
-    return (not errors), errors
+        chunk = f"### `{rel}`\n```\n{body.strip()}\n```"
+        if sum(len(x) for x in snippets) + len(chunk) > budget:
+            break
+        snippets.append(chunk)
+    return (
+        "# Repo Recon Sub-Agent (Read-Only, Schema v2)\n\n"
+        f"Target `--source`: `{idx.target_source}`\n"
+        "Inspect the repository index and build/CI files, then output ONLY a JSON object matching `ReconPlan` v2:\n"
+        "```json\n"
+        "{\n"
+        '  "schema_version": 2,\n'
+        '  "build_tool": "gradle|maven|node|python|cargo|go",\n'
+        '  "target_modules": ["<module-name>"],\n'
+        '  "modules": [{\n'
+        '    "name": "...", "root": ".", "build_file": "...", "build_tool": "...",\n'
+        '    "source_roots": ["..."], "test_roots": ["..."],\n'
+        '    "build_command": [...], "build_cwd": ".", "test_command": [...], "test_cwd": ".",\n'
+        '    "source_artifact": null, "interpreter": []\n'
+        "  }],\n"
+        '  "excluded_test_paths": [{"path": "...", "reason": "..."}],\n'
+        '  "docs": [...], "protocols": ["cli"|"http"|"kafka"|"tcp"],\n'
+        '  "evidence": [{"path": "...", "reason": "..."}]\n'
+        "}\n"
+        "```\n"
+        "Every file in `Candidate Test Files` for target module(s) MUST be covered by either a module's "
+        "`test_roots` OR `excluded_test_paths` (with non-empty `reason`). Do NOT use shell wrappers.\n\n"
+        f"## RepoIndex Summary\n- Wrappers: `{list(idx.wrappers)}`\n- Build files: `{list(idx.build_files)}`\n"
+        f"- CI files: `{list(idx.ci_files)}`\n- Docs: `{list(idx.doc_files[:30])}`\n"
+        f"- Candidate Test Files ({len(idx.candidate_test_files)}): `{list(idx.candidate_test_files[:120])}`\n\n"
+        + "\n\n".join(snippets)
+    )
+
+
+def run_adopt_pre_analysis(
+    repo_root: str | Path,
+    driver: AgentDriver,
+    *,
+    source: str | None = None,
+    repo_index: RepoIndex | None = None,
+    cache_path: Path | None = None,
+    scratch_root: Path | None = None,
+    transcript_dir: Path | None = None,
+    timeout_s: int = 300,
+    max_workers: int = 3,
+    masked_paths: Sequence[str] = (),
+    sandbox_runner: Sequence[str] = (),
+    env_allowlist: tuple[str, ...] | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run read-only Recon + Mapper agents inside an isolated `0444`/`0555` snapshot workspace."""
+    if cache_path is not None and cache_path.is_file():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+
+    repo = Path(repo_root).resolve()
+    idx = repo_index or build_repo_index(repo, source)
+    ws = WorkspaceManager(repo, ("specs",))
+    tmp_parent = scratch_root or Path(tempfile.gettempdir())
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    snap_ctx = tempfile.TemporaryDirectory(prefix="factory-ro-recon-", dir=str(tmp_parent))
+    t_ctx = tempfile.TemporaryDirectory(prefix="factory-ro-logs-") if transcript_dir is None else None
+    log_dir = transcript_dir if transcript_dir is not None else Path(t_ctx.name)  # type: ignore[union-attr]
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    ro_files = (*idx.build_files, *idx.wrappers, *idx.ci_files, *idx.doc_files, *idx.candidate_test_files, *idx.source_files)
+    ro_policy = ToolPolicy(
+        allow_write=False,
+        allow_shell=False,
+        available_tools=("view", "grep", "glob"),
+        excluded_tools=("write", "edit", "bash", "shell"),
+        read_only_paths=(".",),
+        masked_paths=tuple(masked_paths),
+        sandbox_runner=tuple(sandbox_runner),
+    )
+
+    snap_dir = Path(snap_ctx.name) / "snapshot"
+    try:
+        baseline_fp = ws.export_readonly_recon_workspace(repo, snap_dir, ro_files)
+        task_base: dict[str, Any] = {
+            "role": "recon",
+            "workdir": snap_dir,
+            "timeout_s": min(timeout_s, 300),
+            "tool_policy": ro_policy,
+            "on_progress": on_progress,
+        }
+        if env_allowlist is not None:
+            task_base["env_allowlist"] = env_allowlist
+
+        res_recon = driver.run(AgentTask(
+            prompt=_build_recon_prompt(repo, idx),
+            transcript_path=log_dir / "recon-build.log",
+            **task_base,
+        ))
+        ws.verify_readonly_recon_workspace(snap_dir, baseline_fp)
+        if res_recon.exit_code != 0:
+            raise ReconValidationError(f"Recon Agent exited {res_recon.exit_code}: {res_recon.summary[:240]}")
+        raw_obj = extract_json_payload(read_result_output(res_recon))
+        plan = validate_recon_plan(repo, raw_obj, repo_index=idx, source=source)
+        runner_mapping = resolve_runner_mapping(plan)
+
+        mod_by_name = {m.name: m for m in plan.modules}
+        target_mods = [mod_by_name[n] for n in plan.target_modules]
+        modules_to_map: list[tuple[AdoptModule, list[str]]] = []
+        for rm in target_mods:
+            m_tests = tuple(tf for tf in idx.candidate_test_files if any(_is_under(tf, tr) for tr in rm.test_roots))
+            if not m_tests:
+                continue
+            m_sources = [sf for sf in idx.source_files if any(_is_under(sf, sr) for sr in rm.source_roots)][:40]
+            modules_to_map.append((AdoptModule(rm.name, rm.root, m_tests), m_sources))
+
+        def _map_one(i_and_item: tuple[int, tuple[AdoptModule, list[str]]]) -> tuple[list[BehaviorCandidate], list[str]]:
+            i, (amod, mfiles) = i_and_item
+            t_mod = log_dir / f"recon-mapper-{i}-{amod.name}.log"
+
+            def _call(p: str) -> str:
+                r = driver.run(AgentTask(prompt=p, transcript_path=t_mod, **task_base))
+                if r.exit_code != 0:
+                    raise ReconValidationError(f"Mapper Agent for {amod.name!r} exited {r.exit_code}")
+                return read_result_output(r)
+
+            raw_cands = extract_module_behaviors(amod, repo_root=repo, extractor=_call, main_files=mfiles)
+            return ground_candidates_to_test_files(repo, raw_cands, amod.test_files)
+
+        all_grounded: list[BehaviorCandidate] = []
+        warnings: list[str] = []
+        if modules_to_map:
+            workers = max(1, min(max_workers, len(modules_to_map)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_map_one, (i, item)) for i, item in enumerate(modules_to_map, 1)]
+                for fut in futs:
+                    cands_i, warns_i = fut.result()
+                    all_grounded.extend(cands_i)
+                    warnings.extend(warns_i)
+            ws.verify_readonly_recon_workspace(snap_dir, baseline_fp)
+
+        behaviors, gaps = merge_and_assign_ids(all_grounded)
+        payload: dict[str, Any] = {
+            "schema_version": RECON_SCHEMA_VERSION,
+            "recon_plan": plan.to_dict(),
+            "runner_mapping": runner_mapping,
+            "behaviors": behaviors,
+            "gaps": gaps,
+            "warnings": warnings,
+        }
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        return payload
+    finally:
+        ws.cleanup_readonly_recon_workspace(snap_dir)
+        snap_ctx.cleanup()
+        if t_ctx is not None:
+            t_ctx.cleanup()
+
+
+def materialize_adopt_contract_draft(
+    worktree: str | Path,
+    feature_id: str,
+    change_id: str,
+    *,
+    owner: str,
+    pre: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministically materialize `boundary.yaml`, `spec.md`, `behaviors.yaml`, `runner.yaml`, and `CHG`."""
+    wt = Path(worktree).resolve()
+    plan = pre["recon_plan"]
+    runner_map = dict(pre["runner_mapping"])
+    behaviors = list(pre.get("behaviors") or ())
+    gaps = list(pre.get("gaps") or ())
+    slug = re.sub(r"[^a-z0-9]+", "-", feature_id.lower()).strip("-") or "app"
+    sys_name = re.sub(r"^\d+-", "", slug) or "app"
+
+    sys_dir = wt / "specs" / "systems"
+    sys_dir.mkdir(parents=True, exist_ok=True)
+    existing_boundaries = sorted(sys_dir.glob("*.boundary.yaml"))
+    if existing_boundaries:
+        b_doc = yaml.safe_load(existing_boundaries[0].read_text(encoding="utf-8")) or {}
+        boundary_ref = f"{b_doc.get('system', sys_name)}@{b_doc.get('version', 1)}"
+    else:
+        protos = [p for p in (plan.get("protocols") or ()) if p in ("cli", "http", "kafka")] or ["cli"]
+        upstream = []
+        comparators = []
+        for p in protos:
+            if p == "http":
+                upstream.append({"protocol": "http", "operations": ["GET /health"], "auth": "none"})
+                comparators.append({"path": "status", "mode": "exact"})
+            elif p == "kafka":
+                upstream.append({"protocol": "kafka", "operations": ["events"], "auth": "none"})
+                comparators.append({"path": "published", "mode": "exact"})
+            else:
+                upstream.append({"protocol": "cli", "operations": ["run"], "auth": "none"})
+                comparators.append({"path": "exit_code", "mode": "exact"})
+        boundary_doc = {
+            "system": sys_name, "version": 1, "owner": owner, "declared_at": "2026-12-31",
+            "faces": {
+                "upstream": upstream,
+                "user": [{"surface": "test-suite", "observables": [c["path"] for c in comparators]}],
+                "downstream": [],
+            },
+            "outcomes": {"ok": "verified by mapped regression tests"},
+            "state": {"files": {"mode": "read-only", "paths": "per trace"}},
+            "env": {"clock": "fixed"},
+            "comparators": comparators,
+            "unknowns": [],
+        }
+        (sys_dir / f"{sys_name}.boundary.yaml").write_text(
+            yaml.safe_dump(boundary_doc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n"
+        )
+        boundary_ref = f"{sys_name}@1"
+
+    fdir = wt / "specs" / feature_id
+    fdir.mkdir(parents=True, exist_ok=True)
+    pack_name = f"{sys_name}/baseline"
+    pack_doc = {
+        "pack": pack_name,
+        "version": 1,
+        "boundary": boundary_ref,
+        "owner": owner,
+        "updated_at": "2026-12-31",
+        "known_deviations": [],
+        "behaviors": behaviors,
+    }
+    (fdir / "behaviors.yaml").write_text(
+        yaml.safe_dump(pack_doc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n"
+    )
+    (fdir / "runner.yaml").write_text(
+        yaml.safe_dump(runner_map, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n"
+    )
+    if not (fdir / "corpus.jsonl").is_file():
+        (fdir / "corpus.jsonl").write_text("", encoding="utf-8", newline="\n")
+
+    req_lines = []
+    seen_reqs: set[str] = set()
+    for b in behaviors:
+        for r in b.get("requirements") or ():
+            if r not in seen_reqs:
+                seen_reqs.add(r)
+                req_lines.append(f"- **{r}**: {b['title']}")
+    gap_lines = [f"- GAP ({g.get('module', '-')}): {g.get('title', '')}" for g in gaps]
+    spec_md = (
+        f"---\nfeature: {feature_id}\nowner: {owner}\nstatus: draft\n---\n"
+        f"# {feature_id} Baseline Specification\n\n"
+        "## Functional requirements\n\n" + ("\n".join(req_lines) or "- **FR-001**: Baseline behavior") + "\n\n"
+        + ("## Recorded test gaps\n\n" + "\n".join(gap_lines) + "\n\n" if gap_lines else "")
+        + "## Open questions\n\n- [x] None.\n"
+    )
+    (fdir / "spec.md").write_text(spec_md, encoding="utf-8", newline="\n")
+
+    chg_dir = wt / "changes"
+    chg_dir.mkdir(parents=True, exist_ok=True)
+    chg_rel = f"changes/{change_id}.yaml"
+    chg_doc = {
+        "change": change_id,
+        "pack": f"{pack_name}@1",
+        "boundary": boundary_ref,
+        "behaviors": [b["id"] for b in behaviors],
+        "reason": f"adopt baseline for {feature_id}",
+        "owner": owner,
+        "status": "proposed",
+        "declared_at": "2026-12-31",
+    }
+    (wt / chg_rel).write_text(
+        yaml.safe_dump(chg_doc, sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n"
+    )
+    return {
+        "change_path": chg_rel,
+        "runner_locked": runner_map,
+        "test_behaviors_locked": {
+            b["id"]: list((b.get("evidence") or {}).get("tests") or ())
+            for b in behaviors
+        },
+    }
+
+
+def verify_locked_adopt_fields(worktree: str | Path, feature_id: str, locked: dict[str, Any]) -> None:
+    """Fail-closed if a downstream agent altered verified `runner.yaml` commands or `kind: test` selectors."""
+    wt = Path(worktree).resolve()
+    fdir = wt / "specs" / feature_id
+    runner_path = fdir / "runner.yaml"
+    beh_path = fdir / "behaviors.yaml"
+    if not runner_path.is_file() or not beh_path.is_file():
+        raise ContractLockViolation("locked contract files runner.yaml or behaviors.yaml were deleted")
+    cur_runner = yaml.safe_load(runner_path.read_text(encoding="utf-8")) or {}
+    expected_runner = locked.get("runner_locked") or {}
+    for key in ("root", "build", "build_cwd", "test_command", "test_cwd", "source", "interpreter"):
+        if key in expected_runner and cur_runner.get(key) != expected_runner[key]:
+            raise ContractLockViolation(
+                f"runner.yaml locked field {key!r} tampered: expected {expected_runner[key]!r}, got {cur_runner.get(key)!r}"
+            )
+        if key not in expected_runner and key in ("build", "test_command") and cur_runner.get(key):
+            raise ContractLockViolation(f"runner.yaml unauthorized unverified command added under {key!r}")
+
+    cur_pack = yaml.safe_load(beh_path.read_text(encoding="utf-8")) or {}
+    cur_behs = {
+        str(b.get("id")): list(((b.get("evidence") or {}).get("tests")) or ())
+        for b in (cur_pack.get("behaviors") or ())
+        if isinstance(b, dict) and (b.get("evidence") or {}).get("kind") == "test"
+    }
+    expected_behs = locked.get("test_behaviors_locked") or {}
+    for bid, exp_tests in expected_behs.items():
+        if cur_behs.get(bid) != exp_tests:
+            raise ContractLockViolation(
+                f"behaviors.yaml locked test mapping for {bid!r} tampered: expected {exp_tests!r}, got {cur_behs.get(bid)!r}"
+            )
+
+
+def format_pre_analysis_brief(pre: dict[str, Any]) -> str:
+    """Render validated `ReconPlan` v2 + grounded mappings for human review & constrained trace drafting."""
+    plan = pre.get("recon_plan") or {}
+    runner_map = pre.get("runner_mapping") or {}
+    behaviors = pre.get("behaviors") or []
+    gaps = pre.get("gaps") or []
+    if not plan and not behaviors and not gaps:
+        return ""
+    lines = [
+        "## Verified ReconPlan v2 (Statically Validated — Pending Human/CI Execution Approval)",
+        "",
+        f"- `build_tool`: `{plan.get('build_tool', '-')}` | `target_modules`: `{plan.get('target_modules', [])}` "
+        f"| `command_status`: `{plan.get('command_status', 'structurally_valid')}`",
+    ]
+    for k in ("build", "build_cwd", "test_command", "test_cwd", "source", "interpreter"):
+        if k in runner_map:
+            lines.append(f"- `runner.{k}` [LOCKED, PENDING APPROVAL]: `{runner_map[k]}`")
+    excl = plan.get("excluded_test_paths") or []
+    if excl:
+        lines.append("")
+        lines.append("### Excluded Test Paths (Requires Human Review)")
+        for item in excl:
+            lines.append(f"- `{item.get('path')}` — {item.get('reason')}")
+    if plan.get("out_of_target_scope_tests"):
+        lines.append(f"- Out-of-target-scope tests in repo: `{plan['out_of_target_scope_tests']}` file(s)")
+    if behaviors:
+        lines.append("")
+        lines.append("### Grounded `behavior -> evidence.tests` (Locked Class/File Selectors)")
+        for beh in behaviors:
+            tests = (beh.get("evidence") or {}).get("tests") or []
+            lines.append(f"- `{beh['id']}` ({beh['title']}) reqs={beh.get('requirements', [])} -> tests=`{tests}`")
+    if gaps:
+        lines.append("")
+        lines.append("### Identified Test Gaps")
+        for g in gaps:
+            lines.append(f"- [GAP] ({g.get('module', '-')}) {g.get('title', '')}")
+    return "\n".join(lines) + "\n"

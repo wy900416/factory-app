@@ -25,7 +25,7 @@ from bpack.contracts import (
 )
 from bpack.corpus import load_corpus
 from bpack.discriminating import verify_discriminating
-from bpack.discovery import discover_test_inventory
+from bpack.discovery import build_repo_index
 from bpack.frozen import audit_suite_change, generate, load_suite, run_suite, write_frozen_manifest_v2
 from bpack.gate import run_gate
 from bpack.protect import report as protection_report
@@ -142,10 +142,15 @@ def cmd_prompt(args) -> int:
 def cmd_discover(args) -> int:
     root = _root(args)
     if args.json:
-        inv = discover_test_inventory(root, args.source)
-        _write(json.dumps(inv, ensure_ascii=False, indent=2) + "\n", args.out, root)
+        idx = build_repo_index(root, args.source)
+        _write(json.dumps(idx.to_dict(), ensure_ascii=False, indent=2) + "\n", args.out, root)
         return 0
-    _write(build_discover_prompt(args.feature, args.source, root=root), args.out, root)
+    include_idx = not getattr(args, "no_index", False)
+    _write(
+        build_discover_prompt(args.feature, args.source, root=root, include_repo_index=include_idx),
+        args.out,
+        root,
+    )
     return 0
 
 
@@ -514,7 +519,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--feature", required=False, default="001-baseline")
     p_disc.add_argument("--source")
     p_disc.add_argument("--root", default=".")
-    p_disc.add_argument("--json", action="store_true", help="emit discovered test inventory as JSON")
+    p_disc.add_argument("--json", action="store_true", help="emit RepoIndex v2 as JSON")
+    p_disc.add_argument("--no-index", action="store_true", help="omit RepoIndex file listing from discovery prompt")
     p_disc.add_argument("--out")
     p_disc.set_defaults(func=cmd_discover)
 

@@ -536,14 +536,39 @@ def write_frozen_manifest_v2(
         "executed_cases_baseline": live_baseline,
         "tier1_digests": dict(sorted(digests.items())),
     }
-    target = Path(out_path) if out_path else (repo / "tests" / "frozen" / "manifest.json")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    serialized = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if out_path is not None:
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(serialized, encoding="utf-8", newline="\n")
+        return manifest
+
+    frozen_dir = repo / "tests" / "frozen"
+    frozen_dir.mkdir(parents=True, exist_ok=True)
+    per_feature_target = frozen_manifest_v2_path(repo, feature)
+    per_feature_target.write_text(serialized, encoding="utf-8", newline="\n")
+
+    legacy_target = frozen_dir / "manifest.json"
+    legacy_target.write_text(serialized, encoding="utf-8", newline="\n")
     return manifest
+
+
+def frozen_manifest_v2_path(root: str | Path, feature: str) -> Path:
+    return Path(root).resolve() / "tests" / "frozen" / f"{feature}.manifest.json"
+
+
+def resolve_frozen_manifest_v2(root: str | Path, feature: str) -> dict | None:
+    """Load feature-scoped `<feature>.manifest.json`, falling back to legacy `manifest.json` if matching."""
+    repo = Path(root).resolve()
+    per_feat = frozen_manifest_v2_path(repo, feature)
+    if per_feat.is_file():
+        return load_frozen_manifest_v2(per_feat)
+    legacy = repo / "tests" / "frozen" / "manifest.json"
+    if legacy.is_file():
+        doc = load_frozen_manifest_v2(legacy)
+        if not doc.get("feature") or doc.get("feature") == feature:
+            return doc
+    return None
 
 
 def load_frozen_manifest_v2(path: str | Path) -> dict:

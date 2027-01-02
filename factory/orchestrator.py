@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -11,8 +12,16 @@ from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
-from factory.adopt import format_pre_analysis_brief, run_adopt_pre_analysis
-from factory.config import FactoryConfig
+from bpack.discovery import RepoIndex
+from factory.adopt import (
+    ContractLockViolation,
+    compute_recon_cache_key,
+    format_pre_analysis_brief,
+    materialize_adopt_contract_draft,
+    run_adopt_pre_analysis,
+    verify_locked_adopt_fields,
+)
+from factory.config import ConfigError, FactoryConfig
 from factory.drivers import AgentDriver, AgentTask, ToolPolicy, create_driver
 from factory.escalation import (
     build_contract_summary,
@@ -288,13 +297,13 @@ class Orchestrator:
 
     def _get_recon_driver(self) -> AgentDriver | None:
         if not self.config.policy.pre_analyze:
-            return None
+            raise ConfigError("policy.pre_analyze=False is not allowed in ADOPT; Recon Agent is mandatory")
         if self._recon_driver is not None:
             return self._recon_driver
         if self.config.drivers.recon:
             self._recon_driver = create_driver(self.config.drivers.recon, self.config)
             return self._recon_driver
-        if not self._injected_contract_driver and self.config.drivers.contract in ("copilot-headless", "grok-headless"):
+        if not self._injected_contract_driver:
             return self._get_contract_driver()
         return None
 
@@ -426,6 +435,8 @@ class Orchestrator:
         auto_approve: bool = False,
         keep_workspaces: bool = False,
     ) -> RunState:
+        if not self.config.policy.pre_analyze:
+            raise ConfigError("policy.pre_analyze=False is not allowed in ADOPT; Recon Agent is mandatory")
         with self.store.lock_repo():
             base_commit = self.ws.ensure_integration_branch()
             state = self.store.create_run(
@@ -840,48 +851,116 @@ class Orchestrator:
                 pass
         return "\n".join(lines) + "\n"
 
-    def _ensure_pre_analysis_brief(self, state: RunState, wt: Path) -> str:
-        cache_path = self.store.run_dir(state.run_id) / "pre-analysis.json"
-        if cache_path.is_file():
-            try:
-                return format_pre_analysis_brief(json.loads(cache_path.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
-                return ""
+    def _worktree_dirty_sha256(self, wt: Path) -> str:
+        st = self.ws._git(wt, "status", "--porcelain", "-z", check=False).stdout
+        if not st:
+            return ""
+        diff = self.ws._git(wt, "diff", "HEAD", check=False).stdout
+        h = hashlib.sha256()
+        h.update(st.encode("utf-8", errors="replace"))
+        h.update(b"\0")
+        h.update(diff.encode("utf-8", errors="replace"))
+        return h.hexdigest()
+
+    def _run_verified_adopt_recon(
+        self,
+        state: RunState,
+        wt: Path,
+        change_id: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        assert state.feature_id is not None
         recon_drv = self._get_recon_driver()
         if recon_drv is None:
-            return ""
-        self._emit_progress(f"running pre-analysis small agents (driver='{recon_drv.name}')...")
+            return None, ""
+
+        raw_idx = self.gate.discover_index(wt, source=state.source_path)
+        repo_idx = RepoIndex.from_dict(raw_idx)
+        head_sha = self.ws.current_head(wt)
+        dirty_sha = self._worktree_dirty_sha256(wt)
+        drv_model = getattr(recon_drv, "model", None) or ""
+        cache_key = compute_recon_cache_key(
+            repo_index=repo_idx,
+            git_head_sha=head_sha,
+            dirty_status_sha256=dirty_sha,
+            target_source=repo_idx.target_source,
+            driver_signature=f"{recon_drv.name}:{drv_model}",
+        )
+        shared_cache = self.store.state_base / "cache" / "recon" / f"{cache_key}.json"
+        run_cache = self.store.run_dir(state.run_id) / "pre-analysis.json"
+
+        self._emit_progress(f"running read-only Recon & Mapper agents (driver='{recon_drv.name}')...")
         pre = run_adopt_pre_analysis(
             wt,
             recon_drv,
             source=state.source_path,
-            cache_path=cache_path,
+            repo_index=repo_idx,
+            cache_path=shared_cache,
+            scratch_root=self.store.state_base / "scratch",
             transcript_dir=self.store.run_dir(state.run_id) / "transcripts",
             timeout_s=min(self.config.budgets.agent_timeout_s, 300),
             max_workers=self.config.policy.recon_max_workers,
             masked_paths=self.store.masked_paths_for_agent(),
+            sandbox_runner=self.config.policy.sandbox_runner,
             env_allowlist=self.config.env_allowlist,
             on_progress=self._emit_progress if self._on_progress is not None else None,
         )
-        # Mechanically revert any unauthorized file edits if a driver ignored read-only policy.
-        self.ws.check_and_revert_adopt_source(wt, state.base_commit or "HEAD")
+        run_cache.parent.mkdir(parents=True, exist_ok=True)
+        run_cache.write_text(json.dumps(pre, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+        locked = materialize_adopt_contract_draft(
+            wt, state.feature_id, change_id, owner=self.config.owner, pre=pre,
+        )
+        state.change_path = locked["change_path"]
+        state.metadata["locked_adopt_fields"] = locked
+        state.metadata["recon_cache_key"] = cache_key
+        state.metadata["adopt_review"] = {
+            "recon_plan": pre.get("recon_plan"),
+            "runner_mapping": pre.get("runner_mapping"),
+            "gaps": pre.get("gaps"),
+            "warnings": pre.get("warnings"),
+        }
+        self.store.save_state(state)
         self._log(
             state,
             "adopt_pre_analysis",
             {
                 "driver": recon_drv.name,
+                "cache_key": cache_key,
                 "behaviors": len(pre.get("behaviors") or ()),
                 "gaps": len(pre.get("gaps") or ()),
                 "warnings": list(pre.get("warnings") or ()),
             },
         )
-        return format_pre_analysis_brief(pre)
+        return pre, format_pre_analysis_brief(pre)
 
     def _run_adopt_contract_loop(self, state: RunState, wt: Path) -> RunState:
         assert state.feature_id is not None and state.source_path is not None
         change_id = str(state.metadata.get("change_id") or _next_change_id(wt))
         feedback = str(state.metadata.get("contract_feedback") or "")
-        pre_brief = self._ensure_pre_analysis_brief(state, wt)
+        pre, pre_brief = self._run_verified_adopt_recon(state, wt, change_id)
+        locked_fields = state.metadata.get("locked_adopt_fields")
+        pre_approved_exec = bool(state.approved or state.metadata.get("auto_approve"))
+
+        if (
+            pre is not None
+            and pre.get("behaviors")
+            and not self._injected_contract_driver
+            and not feedback
+        ):
+            check = self.gate.check_contract(wt, [state.feature_id])
+            self.store.write_gate_report(state.run_id, "contract-check-adopt-materialized.json", check.to_dict())
+            if check.ok and not check.open_questions:
+                if pre_approved_exec:
+                    replay_failure = self._run_adopt_baseline_replay(state, wt, 0)
+                    if replay_failure is None:
+                        return state
+                    _, bundle = replay_failure
+                    feedback = bundle.text
+                    state.metadata["contract_feedback"] = feedback
+                    self.store.save_state(state)
+                else:
+                    return state
+
         driver = self._get_contract_driver()
         max_attempts = self.config.budgets.contract_attempts + self._budget_ext(state)
 
@@ -910,7 +989,12 @@ class Orchestrator:
                     },
                 )
             else:
-                discover_prompt = self.gate.discover(wt, state.feature_id, source=state.source_path)
+                discover_prompt = self.gate.discover(
+                    wt,
+                    state.feature_id,
+                    source=state.source_path,
+                    include_repo_index=(pre is None),
+                )
                 if pre_brief:
                     discover_prompt = f"{pre_brief}\n{discover_prompt}"
                 prompt = render_prompt(
@@ -924,20 +1008,44 @@ class Orchestrator:
                 )
             self.store.write_prompt(state.run_id, f"adopt-{attempt}.md", prompt)
             transcript = self.store.transcript_path(state.run_id, f"adopt-{attempt}.log")
-            task = AgentTask(
-                role="contract",
-                workdir=wt,
-                prompt=prompt,
-                timeout_s=self.config.budgets.agent_timeout_s,
-                tool_policy=ToolPolicy(
-                    allow_write=True,
-                    allow_shell=True,
-                    masked_paths=self.store.masked_paths_for_agent(),
-                ),
-                transcript_path=transcript,
-                env_allowlist=self.config.env_allowlist,
-                on_progress=self._emit_progress if self._on_progress is not None else None,
-            )
+
+            if locked_fields is not None:
+                export_ws = self._contract_export_path(state.run_id)
+                export_snap = self.ws.export_contract_workspace(wt, export_ws)
+                task = AgentTask(
+                    role="contract",
+                    workdir=export_ws,
+                    prompt=prompt,
+                    timeout_s=self.config.budgets.agent_timeout_s,
+                    tool_policy=ToolPolicy(
+                        allow_write=True,
+                        allow_shell=False,
+                        masked_paths=self.store.masked_paths_for_agent(),
+                        sandbox_runner=self.config.policy.sandbox_runner,
+                    ),
+                    transcript_path=transcript,
+                    env_allowlist=self.config.env_allowlist,
+                    on_progress=self._emit_progress if self._on_progress is not None else None,
+                )
+            else:
+                export_ws = None
+                export_snap = {}
+                task = AgentTask(
+                    role="contract",
+                    workdir=wt,
+                    prompt=prompt,
+                    timeout_s=self.config.budgets.agent_timeout_s,
+                    tool_policy=ToolPolicy(
+                        allow_write=True,
+                        allow_shell=False,
+                        masked_paths=self.store.masked_paths_for_agent(),
+                        sandbox_runner=self.config.policy.sandbox_runner,
+                    ),
+                    transcript_path=transcript,
+                    env_allowlist=self.config.env_allowlist,
+                    on_progress=self._emit_progress if self._on_progress is not None else None,
+                )
+
             self._emit_progress(
                 f"adopt attempt {attempt}/{max_attempts}: running driver '{driver.name}' "
                 f"(timeout={task.timeout_s}s, transcript={transcript})"
@@ -947,13 +1055,29 @@ class Orchestrator:
                 f"adopt attempt {attempt}/{max_attempts} finished (exit={result.exit_code}, duration={result.duration_s}s)"
             )
             self._log(state, "contract_attempt", {"attempt": attempt, "driver": driver.name, "exit_code": result.exit_code})
-            reverted = self.ws.check_and_revert_adopt_source(wt, state.base_commit or "HEAD")
-            if reverted:
-                self._emit_progress(f"reverted {len(reverted)} unauthorized source edit(s): {', '.join(reverted)}")
-                feedback = "## Source Modification Blocked\nReverted:\n" + "\n".join(f"- `{p}`" for p in reverted)
-                state.metadata["contract_feedback"] = feedback
-                self.store.save_state(state)
-                continue
+
+            if export_ws is not None and locked_fields is not None:
+                try:
+                    self.ws.sync_contract_back(export_ws, wt, export_snap, target_feature=state.feature_id, allowed_change_path=f"changes/{change_id}.yaml")
+                finally:
+                    self._wipe_contract_export(state.run_id)
+                try:
+                    verify_locked_adopt_fields(wt, state.feature_id, locked_fields)
+                except ContractLockViolation:
+                    if pre is not None:
+                        materialize_adopt_contract_draft(
+                            wt, state.feature_id, change_id, owner=self.config.owner, pre=pre,
+                        )
+                    raise
+            else:
+                reverted = self.ws.check_and_revert_adopt_source(wt, state.base_commit or "HEAD")
+                if reverted:
+                    self._emit_progress(f"reverted {len(reverted)} unauthorized source edit(s): {', '.join(reverted)}")
+                    feedback = "## Source Modification Blocked\nReverted:\n" + "\n".join(f"- `{p}`" for p in reverted)
+                    state.metadata["contract_feedback"] = feedback
+                    self.store.save_state(state)
+                    continue
+
             if result.exit_code != 0:
                 self._emit_progress(f"driver failed: {result.summary[:200]}")
                 feedback = f"Discovery exited with code {result.exit_code}: {result.summary}"
@@ -995,8 +1119,6 @@ class Orchestrator:
             self._emit_progress(
                 f"contract check passed ({check.errors} errors, {check.warnings} warnings)"
             )
-            # If genuine open questions remain, hand off to approval to collect human decisions first;
-            # on resume, the loop re-runs and still enforces full live baseline replay before CHG approval.
             if check.open_questions:
                 state.change_path = _ensure_chg_file_exists(
                     wt, state.feature_id, change_id, self.config.owner,
@@ -1008,25 +1130,25 @@ class Orchestrator:
                 self.store.save_state(state)
                 return state
 
-            # Mandatory pre-approval baseline replay: check -> reconcile -> discriminating.
-            replay_failure = self._run_adopt_baseline_replay(state, wt, attempt)
-            if replay_failure is not None:
-                stage_name, bundle = replay_failure
-                if bundle.signature and bundle.signature == state.last_failure_signature:
-                    state.repeat_failure_count += 1
-                else:
-                    state.last_failure_signature = bundle.signature
-                    state.repeat_failure_count = 1
-                if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
-                    return self._escalate(
-                        state, "contract_stuck_loop",
-                        f"identical baseline {stage_name} failure repeated {state.repeat_failure_count} times",
-                        worktree_for_summary=wt,
-                    )
-                state.metadata["contract_feedback"] = bundle.text
-                feedback = bundle.text
-                self.store.save_state(state)
-                continue
+            if pre_approved_exec:
+                replay_failure = self._run_adopt_baseline_replay(state, wt, attempt)
+                if replay_failure is not None:
+                    stage_name, bundle = replay_failure
+                    if bundle.signature and bundle.signature == state.last_failure_signature:
+                        state.repeat_failure_count += 1
+                    else:
+                        state.last_failure_signature = bundle.signature
+                        state.repeat_failure_count = 1
+                    if state.repeat_failure_count >= self.config.budgets.stuck_repeat_limit:
+                        return self._escalate(
+                            state, "contract_stuck_loop",
+                            f"identical baseline {stage_name} failure repeated {state.repeat_failure_count} times",
+                            worktree_for_summary=wt,
+                        )
+                    state.metadata["contract_feedback"] = bundle.text
+                    feedback = bundle.text
+                    self.store.save_state(state)
+                    continue
 
             state.change_path = _ensure_chg_file_exists(
                 wt, state.feature_id, change_id, self.config.owner,
@@ -1296,12 +1418,16 @@ class Orchestrator:
         auto_cli = bool(state.metadata.get("auto_approve"))
         if not state.approved and not auto_cli:
             summary, _, _ = build_contract_summary(wt, state.feature_id, state.change_path)
+            esc_details: dict[str, Any] = {}
+            if state.metadata.get("adopt_review"):
+                esc_details["adopt_review"] = state.metadata["adopt_review"]
             return self._escalate(
                 state,
                 "chg_approval",
                 summary,
                 waiting_human=True,
                 worktree_for_summary=wt,
+                details=esc_details or None,
             )
 
         state.approved = True

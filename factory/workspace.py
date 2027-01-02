@@ -96,6 +96,10 @@ class WorkspaceError(RuntimeError):
     """Raised when workspace isolation or git operations fail."""
 
 
+class ReconReadOnlyViolation(WorkspaceError):
+    """Raised when a read-only Recon or Mapper execution mutates its 0444/0555 snapshot workspace."""
+
+
 @dataclass(frozen=True)
 class ContractSyncResult:
     synced: tuple[str, ...] = ()
@@ -130,6 +134,60 @@ def _snapshot_tree(root: Path) -> dict[str, str]:
                 continue
             snapshot[full.relative_to(root).as_posix()] = _sha256_file(full)
     return snapshot
+
+
+def _readonly_tree_fingerprint(root: Path) -> dict[str, tuple[str, int, str]]:
+    fp: dict[str, tuple[str, int, str]] = {}
+    if not root.exists():
+        return fp
+    fp["."] = ("dir", os.lstat(root).st_mode & 0o777, "")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        dp = Path(dirpath)
+        for d in dirnames:
+            full_d = dp / d
+            rel_d = full_d.relative_to(root).as_posix()
+            st = os.lstat(full_d)
+            if full_d.is_symlink():
+                fp[rel_d] = ("symlink", st.st_mode & 0o777, os.readlink(full_d))
+            else:
+                fp[rel_d] = ("dir", st.st_mode & 0o777, "")
+        for fn in sorted(filenames):
+            full_f = dp / fn
+            rel_f = full_f.relative_to(root).as_posix()
+            st = os.lstat(full_f)
+            if full_f.is_symlink():
+                fp[rel_f] = ("symlink", st.st_mode & 0o777, os.readlink(full_f))
+            elif full_f.is_file():
+                fp[rel_f] = ("file", st.st_mode & 0o777, _sha256_file(full_f))
+            else:
+                fp[rel_f] = ("other", st.st_mode & 0o777, "")
+    return fp
+
+
+def _chmod_writable_for_cleanup(root: Path) -> None:
+    if not root.exists() or root.is_symlink():
+        return
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for d in dirnames:
+            p = dp / d
+            if not p.is_symlink():
+                try:
+                    os.chmod(p, 0o700)
+                except OSError:
+                    pass
+        for fn in filenames:
+            p = dp / fn
+            if not p.is_symlink():
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
 
 
 def _is_safe_rel(rel: str) -> bool:
@@ -291,6 +349,79 @@ class WorkspaceManager:
             (target / "REQUEST.md").write_text(request_text, encoding="utf-8", newline="\n")
         return snapshot
 
+    def export_readonly_recon_workspace(
+        self,
+        src_root: str | Path,
+        dest: str | Path,
+        rel_files: Sequence[str],
+    ) -> dict[str, tuple[str, int, str]]:
+        """Export indexed files (NO .git, NO .factory, NO binaries/symlinks) with 0444/0555 permissions."""
+        src = Path(src_root).resolve()
+        target = Path(dest).resolve()
+        if target.exists():
+            self.cleanup_readonly_recon_workspace(target)
+        target.mkdir(parents=True, exist_ok=True)
+
+        for raw_rel in sorted(dict.fromkeys(rel_files)):
+            rel = raw_rel.strip().replace("\\", "/").lstrip("./")
+            if not _is_safe_rel(rel) or rel.startswith((".git/", ".factory/")):
+                continue
+            src_file = src / rel
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            try:
+                src_file.resolve().relative_to(src)
+            except ValueError:
+                continue
+            dst_file = target / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_file, dst_file)
+
+        all_dirs: list[Path] = []
+        for dirpath, _dirnames, filenames in os.walk(target, topdown=False, followlinks=False):
+            dp = Path(dirpath)
+            for fn in filenames:
+                os.chmod(dp / fn, 0o444)
+            all_dirs.append(dp)
+        for dp in all_dirs:
+            os.chmod(dp, 0o555)
+        return _readonly_tree_fingerprint(target)
+
+    def verify_readonly_recon_workspace(
+        self,
+        dest: str | Path,
+        baseline_fp: dict[str, tuple[str, int, str]],
+    ) -> None:
+        """Fail-closed if any file, directory, symlink, or permission bit changed in the readonly snapshot."""
+        target = Path(dest).resolve()
+        after_fp = _readonly_tree_fingerprint(target)
+        if after_fp == baseline_fp:
+            return
+        diffs: list[str] = []
+        all_keys = sorted(set(baseline_fp) | set(after_fp))
+        for k in all_keys:
+            b = baseline_fp.get(k)
+            a = after_fp.get(k)
+            if b is None:
+                diffs.append(f"created {k!r}")
+            elif a is None:
+                diffs.append(f"deleted {k!r}")
+            elif b != a:
+                if b[1] != a[1]:
+                    diffs.append(f"chmod {k!r} ({oct(b[1])} -> {oct(a[1])})")
+                else:
+                    diffs.append(f"modified {k!r}")
+        raise ReconReadOnlyViolation(
+            f"read-only Recon/Mapper workspace was mutated ({len(diffs)} change(s)): {', '.join(diffs[:8])}"
+        )
+
+    def cleanup_readonly_recon_workspace(self, dest: str | Path) -> None:
+        target = Path(dest).resolve()
+        if not target.exists():
+            return
+        _chmod_writable_for_cleanup(target)
+        shutil.rmtree(target, ignore_errors=True)
+
     def _is_contract_writable(
         self,
         rel: str,
@@ -400,19 +531,23 @@ class WorkspaceManager:
         )
 
     def _load_manifest_tier1_files(self, wt: Path) -> list[str]:
-        mf = wt / "tests" / "frozen" / "manifest.json"
-        if not mf.is_file():
+        frozen_dir = wt / "tests" / "frozen"
+        if not frozen_dir.is_dir():
             return []
-        try:
-            data = json.loads(mf.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        if not isinstance(data, dict) or data.get("schema_version") != 2:
-            return []
-        digests = data.get("tier1_digests")
-        if not isinstance(digests, dict):
-            return []
-        return sorted(str(k).replace("\\", "/") for k in digests)
+        tier1_files: set[str] = set()
+        for mf in sorted(frozen_dir.iterdir()):
+            if not mf.is_file():
+                continue
+            if mf.name == "manifest.json" or mf.name.endswith(".manifest.json"):
+                try:
+                    data = json.loads(mf.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(data, dict) and data.get("schema_version") == 2:
+                    digests = data.get("tier1_digests")
+                    if isinstance(digests, dict):
+                        tier1_files.update(str(k).replace("\\", "/") for k in digests)
+        return sorted(tier1_files)
 
     def check_tier1_paths(
         self,

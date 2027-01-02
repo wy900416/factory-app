@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,9 +16,16 @@ from factory.config import DEFAULT_ENV_ALLOWLIST
 Role = Literal["recon", "contract", "coding"]
 
 
+DEFAULT_READONLY_AVAILABLE_TOOLS: tuple[str, ...] = ("view", "grep", "glob")
+
+
+class DriverPolicyError(RuntimeError):
+    """Raised when a driver cannot enforce a mandatory read-only / no-shell ToolPolicy."""
+
+
 @dataclass(frozen=True)
 class ToolPolicy:
-    """Best-effort tool policy hints passed to drivers (never a security boundary)."""
+    """Execution-layer tool policy enforced by drivers, readonly snapshots, and optional sandbox_runner."""
 
     allow_write: bool = True
     allow_shell: bool = True
@@ -25,6 +33,7 @@ class ToolPolicy:
     excluded_tools: tuple[str, ...] = ()
     read_only_paths: tuple[str, ...] = ()
     masked_paths: tuple[str, ...] = ()
+    sandbox_runner: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,8 +103,11 @@ def _default_transcript_path(task: AgentTask) -> Path:
     if task.transcript_path is not None:
         task.transcript_path.parent.mkdir(parents=True, exist_ok=True)
         return task.transcript_path
-    fallback = task.workdir / f".factory-transcript-{task.role}.log"
-    return fallback
+    if not task.tool_policy.allow_write:
+        ro_dir = Path(tempfile.gettempdir()) / "factory-ro-transcripts"
+        ro_dir.mkdir(parents=True, exist_ok=True)
+        return ro_dir / f"transcript-{os.getpid()}-{time.monotonic_ns()}-{task.role}.log"
+    return task.workdir / f".factory-transcript-{task.role}.log"
 
 
 def _format_cmd_for_log(cmd: Sequence[str], prompt: str) -> str:
@@ -122,7 +134,14 @@ def run_subprocess_driver(
 ) -> AgentResult:
     """Execute a driver subprocess, capture full transcript, and handle timeouts cleanly."""
     transcript_path = _default_transcript_path(task)
-    final_cmd = list(cmd)
+    if task.tool_policy.sandbox_runner:
+        sb_prefix = [
+            tok.replace("{workdir}", str(task.workdir))
+            for tok in task.tool_policy.sandbox_runner
+        ]
+        final_cmd = [*sb_prefix, *cmd]
+    else:
+        final_cmd = list(cmd)
     env = filter_env(task.env, allowlist=task.env_allowlist)
     cmd_display = _format_cmd_for_log(final_cmd, task.prompt)
     env_keys = ", ".join(sorted(env.keys())) or "(none)"
